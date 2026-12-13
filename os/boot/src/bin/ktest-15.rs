@@ -57,11 +57,24 @@
 //! for the tick to wake its sleeper (`hlt` inside the read) never counts,
 //! and a sleeper that ran during a clean call is credited to the call.
 //! Channel 0 not as lab 06 leaves it (mode 2 or 3, low byte then high,
-//! peaking in 1100..=1193), before the rounds or after them, or any latch
-//! above 1193, fails the row: it cannot tell then; so does a check the host
-//! kept off the CPU (no run of back-to-back latches over a whole period by
-//! 250 ms; sprint 9 #115, G2148), whose line says the host did not run it,
-//! never that the PIT is set up wrong. Last, on a pipe of its
+//! peaking in 1100..=1193, every latch on one phase of an unwritten 1193
+//! count), before the rounds or after them, or any latch above 1193, fails
+//! the row: it cannot tell then. The phase (sprint 19 #297, B36, B37): under
+//! TCG, the only accelerator a kir grade runs (G3294), channel 0 and the ACPI
+//! PM timer read one virtual clock, so until channel 0's count is written
+//! again `count + d` (mode 2) or `count + 2d` (mode 3) stays constant mod
+//! 1193, `d` the input clocks the PM timer says have passed. Every latch the
+//! row takes whose two PM stamps lie within `PH_TIGHT_PM` is judged against
+//! the first such latch, and one more than `PH_TOL` off fails the row, a tick
+//! handler that writes channel 0 again on every tick included
+//! (`PH_REARM_OK`). So does a check the host kept off the CPU (fewer than
+//! `PH_MIN_JUDGED` of its latches timed by 250 ms, the check latching on
+//! past its 2 ms until it has them (B40), or no run of back-to-back latches
+//! over a whole period by then; sprint 9 #115, G2148), whose line says the
+//! host did not run it, never that the PIT is set up wrong. A refused first
+//! check's line is printed again after the rounds, among the last lines the
+//! learner is shown. The phase holds while the row's latches come less than
+//! 4.587 s apart (the PM timer's wrap less `PM_BACK_MAX`). Last, on a pipe of its
 //! own with no task asleep on it, the vehicle has helper tasks fill it —
 //! 4096 bytes, then 512 at a time, as many as a first pipe of its own took
 //! before a write waited, whatever the ring's length (G2058, 2026-11-06) —
@@ -133,7 +146,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use kernel::addr::VirtAddr;
 use kernel::console::{self, Fd, FdTable, FileObj, FileRef};
@@ -332,7 +345,9 @@ const PIT_PM: u32 = (PM_HZ * PIT_RELOAD / PIT_INPUT_HZ) as u32;
 /// `pit_check`'s bounds by the PM timer (sprint 9 #115, G2148): it samples
 /// for at least `PIT_MIN_PM` (2 ms) and at most `PIT_CAP_PM` (250 ms; 50
 /// until 2026-11-15, which a loaded host's descheduled vCPU could use up with
-/// a handful of latches).
+/// a handful of latches). Between the two it stops only once it has judged
+/// `PH_MIN_JUDGED` latches of its own (B40, 2026-12-10): a check the host
+/// starved of timed latches at 2 ms latches on rather than fail.
 const PIT_MIN_PM: u32 = 2 * PIT_PM;
 const PIT_CAP_PM: u32 = 250 * PIT_PM;
 /// Two latches are back to back when the PM timer moved at most this much
@@ -346,44 +361,233 @@ const PIT_LINK_PM: u32 = (PM_HZ * 30 / 1_000_000) as u32;
 /// 06 leaves it shows a count in 1100..=1193 among them.
 const PIT_SPAN_PM: u32 = PIT_PM + PIT_PM / 8;
 
+// ── The phase rule (sprint 19 #297 round 2; B36, B37) ───────────────────
+//
+// QEMU's 8254 counts from the moment channel 0's count was last written, by
+// QEMU's virtual clock, and under TCG the ACPI PM timer reads the same clock
+// (every kir grade runs TCG; `G3294` fails if a grade's QEMU line names
+// another accelerator, under which the two are not one clock). With `d` the
+// input clocks since that write, a latched count is `1193 - (d mod 1193)` in
+// mode 2 and `1193 - (2d mod 1193)` in mode 3, so `count + k*d` mod 1193 (`k`
+// 1 or 2) stays constant until the count is written again. The row keeps one
+// phase: the first judged latch of the start check sets it, and every judged
+// latch after it is held to it, the rest of the start check, each round's
+// latch before and after its call (the gate's tries included), each quiet
+// window's ends and the end check. `d` comes from the PM timer: each latch is
+// stamped just before and just after, interrupts off, and the two stamps are
+// its own uncertainty. A count written at any moment not aligned to a reload
+// is off phase for every latch after it, whatever the tick handler's length
+// or the host's IRQ timing, neither of which the rule reads (B36). The PM
+// counts are carried in 64 bits past the timer's 24-bit wrap, which holds
+// while consecutive latches come less than 4.587 s apart (pmtime.rs: the
+// 4.687 s wrap less `PM_BACK_MAX`, a read that far behind being read as no
+// time; `Clock` already asks for 4.5 s): a longer gap breaks the phase, and
+// every latch after it reads off. The start check and the end check each run
+// once per boot (`probe_pipe`, called once from `_start`, takes one before its
+// rounds and one after them), so `PH.site[PH_START]` and `PH.site[PH_END]`,
+// per-boot statics, count that one check's latches alone: the `own` judged
+// count its stop waits for and its `Host` reads (B40).
+
+/// A latch is judged only when its two PM stamps lie at most this far apart
+/// (36 counts, 10.06 us, 12 input clocks: its own count is known to within 7
+/// in mode 2 and 14 in mode 3) and it reads at most 1193. A wider bracket
+/// means the vCPU was taken away inside the read; that latch is loose, only
+/// counted.
+const PH_TIGHT_PM: u32 = 36;
+/// The most a judged latch may lie beyond its own and the first latch's
+/// brackets, in counts, and still be on phase. The honest boots measured lay
+/// at most 0 beyond them; the margin is for hosts and QEMU versions not
+/// measured.
+const PH_TOL: i64 = 8;
+/// The fewest latches a check must judge of its own. Its normal stop waits
+/// for them (B40); one that reaches the cap with fewer fails closed as the
+/// host's (B11), never passes.
+const PH_MIN_JUDGED: u32 = 64;
+/// B37: `false` (A) holds every judged latch to the phase, so a tick handler
+/// that writes channel 0 again on every tick is refused, with a line that
+/// names it. `true` is the ruling's reverse path (B): an off-phase latch that
+/// reads at least 1193, less `k` times the input clocks since the judged latch
+/// before it, less `PH_TOL`, is read as a write of 1193 between the two and
+/// sets the phase from there on.
+const PH_REARM_OK: bool = false;
+
+/// Where a latch is taken: the start check, the rounds, the quiet windows'
+/// ends, the end check. The end check's figures take in every site after the
+/// start check's.
+const PH_START: usize = 0;
+const PH_ROUNDS: usize = 1;
+const PH_WINDOWS: usize = 2;
+const PH_END: usize = 3;
+/// `Phase::ph` before the row's first judged latch.
+const PH_NONE: i64 = i64::MIN;
+
+/// One site's latches: judged (every one after the row's first, which sets
+/// the phase), off phase, the worst distance beyond the brackets among the
+/// judged (in counts), loose.
+struct PhSite {
+    judged: AtomicU32,
+    off: AtomicU32,
+    worst: AtomicI64,
+    loose: AtomicU32,
+}
+
+impl PhSite {
+    const fn new() -> PhSite {
+        PhSite { judged: AtomicU32::new(0), off: AtomicU32::new(0), worst: AtomicI64::new(i64::MIN), loose: AtomicU32::new(0) }
+    }
+}
+
+/// The row's one phase, touched only inside `quiet`, by the vehicle's own
+/// task (one CPU): the last PM stamp and the PM counts since the row's first
+/// latch, the count's step `k` (the start check's read-back), the first
+/// judged latch's phase and half-width, the input clocks at the judged latch
+/// before (for `PH_REARM_OK`), and each site's counts.
+struct Phase {
+    started: AtomicBool,
+    last: AtomicU32,
+    acc: AtomicU64,
+    k: AtomicI64,
+    ph: AtomicI64,
+    half: AtomicI64,
+    prev: AtomicU64,
+    site: [PhSite; 4],
+}
+
+static PH: Phase = Phase {
+    started: AtomicBool::new(false),
+    last: AtomicU32::new(0),
+    acc: AtomicU64::new(0),
+    k: AtomicI64::new(1),
+    ph: AtomicI64::new(PH_NONE),
+    half: AtomicI64::new(0),
+    prev: AtomicU64::new(0),
+    site: [PhSite::new(), PhSite::new(), PhSite::new(), PhSite::new()],
+};
+
+/// Judge one latch `c` taken at `site`, bracketed by the PM reads `t` (just
+/// before `pit_latch`) and `u` (just after), interrupts off. Every latch
+/// steps the row's PM count; a judged one is held to the row's first.
+fn phase(site: usize, t: u32, c: u16, u: u32) {
+    let s = &PH.site[site];
+    let mut last = if PH.started.swap(true, Ordering::Relaxed) { PH.last.load(Ordering::Relaxed) } else { t };
+    let a = PH.acc.load(Ordering::Relaxed) + u64::from(pm_step(&mut last, t));
+    PH.acc.store(a, Ordering::Relaxed);
+    PH.last.store(last, Ordering::Relaxed);
+    let w = pm_ahead(t, u);
+    if w > PH_TIGHT_PM || c > 1193 {
+        s.loose.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let k = PH.k.load(Ordering::Relaxed);
+    // Input clocks since the row's first latch at the two stamps (floored):
+    // the latch lies between them.
+    let dt = a * PIT_INPUT_HZ / PM_HZ;
+    let du = (a + u64::from(w)) * PIT_INPUT_HZ / PM_HZ;
+    let mid = ((dt + du) / 2) as i64;
+    let half = k * (((du - dt) / 2) as i64 + 1);
+    let ph = (i64::from(c) + k * mid).rem_euclid(1193);
+    let since = (du - PH.prev.swap(dt, Ordering::Relaxed)) as i64;
+    let first = PH.ph.load(Ordering::Relaxed);
+    if first == PH_NONE {
+        PH.ph.store(ph, Ordering::Relaxed);
+        PH.half.store(half, Ordering::Relaxed);
+        return;
+    }
+    s.judged.fetch_add(1, Ordering::Relaxed);
+    let mut d = (ph - first).rem_euclid(1193);
+    if d > 596 {
+        d -= 1193;
+    }
+    let x = d.abs() - half - PH.half.load(Ordering::Relaxed);
+    if x <= PH_TOL {
+        s.worst.fetch_max(x, Ordering::Relaxed);
+        return;
+    }
+    if PH_REARM_OK && i64::from(c) >= 1193 - k * since - PH_TOL {
+        PH.ph.store(ph, Ordering::Relaxed);
+        PH.half.store(half, Ordering::Relaxed);
+        return;
+    }
+    s.worst.fetch_max(x, Ordering::Relaxed);
+    s.off.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The phase figures over `sites`: judged, off phase, and the worst distance
+/// beyond the brackets.
+fn ph_figures(sites: core::ops::RangeInclusive<usize>) -> (u32, u32, i64) {
+    let (mut judged, mut off, mut worst) = (0u32, 0u32, i64::MIN);
+    for s in &PH.site[sites] {
+        judged += s.judged.load(Ordering::Relaxed);
+        off += s.off.load(Ordering::Relaxed);
+        worst = worst.max(s.worst.load(Ordering::Relaxed));
+    }
+    (judged, off, worst)
+}
+
 /// Why `pit_check` did not accept channel 0.
 enum PitFail {
     /// The read-back or the latched counts show channel 0 not as lab 06
     /// leaves it: back-to-back latches over a whole cycle missed the top band
     /// or never moved, the mode or the access is another, or a count read
-    /// above 1193.
+    /// above 1193; with the phase clause when judged latches were off phase
+    /// too.
     Setup(String),
-    /// Too few latches to tell: by the cap no run of back-to-back latches
-    /// spanned a cycle, and the ones taken never peaked in the band and moved.
-    /// The host kept the vCPU off its CPU between them; nothing here is the
-    /// kernel's.
+    /// Only the phase showed it: the mode, the access and the counts are as
+    /// lab 06 leaves them, but `off` of `judged` latches lie off the phase an
+    /// unwritten channel 0 keeps, by up to `worst` counts beyond their
+    /// brackets, in a check of `ms`: channel 0 was written after `irq::init`.
+    /// `seen` is the `Setup` reason with the phase clause. The start check
+    /// prints a line of its own for it, which names the per-tick re-arm
+    /// (B37); the end check prints `seen`.
+    Off { seen: String, off: u32, judged: u32, worst: i64, ms: u32 },
+    /// Too few latches to tell: by the cap the check had judged fewer than
+    /// `PH_MIN_JUDGED` of its own (it latches on until it has them, B40), or
+    /// no run of back-to-back latches spanned a cycle and the ones taken
+    /// never peaked in the band and moved. The host kept the vCPU off its CPU
+    /// inside or between the reads; nothing here is the kernel's.
     Host(String),
 }
 
 /// Channel 0 as lab 06 leaves it, or what it reads instead: mode 2 or 3 by
-/// the read-back (command 0xe2), low byte then high, and a latched count that
-/// moves and peaks in 1100..=1193. Each latch is taken with interrupts off
-/// and stamped by the PM timer just before and just after; between latches
-/// interrupts are as the caller has them (on: the vehicle's ticks run during
-/// the check, none is held back). It stops as soon as the latches have shown
-/// it, after at least 2 ms (a peak in the band and a lower count beside it:
-/// one latch is not a moving count, and a vCPU descheduled for 10 ms after
-/// its first latch showed only that one, G2148); or as soon as back-to-back
-/// latches have spanned a whole cycle with none in the band since the last
-/// one there (a reload below 1100, or a channel reprogrammed fast between
-/// short spells at 1193, shows it within about a millisecond at rest); or at
-/// 250 ms by the PM timer. At the cap, a check whose back-to-back latches
-/// never spanned a cycle was under-sampled: the host did not run it, and it
-/// says so (`PitFail::Host`), never that the PIT is set up wrong. Returns how
-/// long one reload interval lasts in PM counts: a period in mode 2, half of
-/// one in mode 3 (whose count reloads twice a period).
-fn pit_check() -> Result<u32, PitFail> {
+/// the read-back (command 0xe2), low byte then high, a latched count that
+/// moves and peaks in 1100..=1193, and every judged latch on the row's phase
+/// (above). Each latch is taken with interrupts off, stamped by the PM timer
+/// just before and just after, and judged at `site` (`PH_START` or
+/// `PH_END`); between latches interrupts are as the caller has them (on: the
+/// vehicle's ticks run during the check, none is held back). It stops as
+/// soon as the latches have shown it, after at least 2 ms and once it has
+/// judged `PH_MIN_JUDGED` latches of its own (a peak in the band and a lower
+/// count beside it: one latch is not a moving count, and a vCPU descheduled
+/// for 10 ms after its first latch showed only that one, G2148; a check the
+/// host starved of timed latches latches on to the cap, B40);
+/// or as soon as back-to-back latches have spanned a whole cycle with none in
+/// the band since the last one there (a reload below 1100, or a channel
+/// reprogrammed fast between short spells at 1193, shows it within about a
+/// millisecond at rest); or at 250 ms by the PM timer. Its answer, the first
+/// that holds: `Setup` when the mode or the access is another, a count read
+/// above 1193, or back-to-back latches spanned a cycle with none in the band;
+/// `Off` (`Setup` with the phase clause, when one of those holds too) when a
+/// judged latch was off phase, the start check's own, or at the end check
+/// any since the start check's (the rounds', the windows' and its own: a
+/// write while the pipe calls ran is seen even when the end check alone
+/// reads clean); `Host` when it reached the cap having judged fewer than
+/// `PH_MIN_JUDGED` latches of its own; `Setup` when no count peaked in the
+/// band or none moved and a back-to-back run spanned a cycle, else `Host`
+/// (under-sampled at the cap: the host did not run it, never that the PIT is
+/// set up wrong).
+/// Otherwise it returns how long one reload interval lasts in PM counts: a
+/// period in mode 2, half of one in mode 3 (whose count reloads twice a
+/// period).
+fn pit_check(site: usize) -> Result<u32, PitFail> {
     let status = quiet(|| {
         outb(0x43, 0xe2);
         inb(0x40)
     });
     let mode = (status >> 1) & 7;
     let access = (status >> 4) & 3;
+    if site == PH_START {
+        PH.k.store(if mode & 3 == 3 { 2 } else { 1 }, Ordering::Relaxed);
+    }
     let (mut low, mut peak, mut above) = (u16::MAX, 0u16, false);
     let mut latches = 0u32;
     // The run of back-to-back latches: the previous latch's start, the end of
@@ -397,7 +601,9 @@ fn pit_check() -> Result<u32, PitFail> {
         let (t, c, u) = quiet(|| {
             let t = pm();
             let c = pit_latch();
-            (t, c, pm())
+            let u = pm();
+            phase(site, t, c, u);
+            (t, c, u)
         });
         latches += 1;
         low = low.min(c);
@@ -416,14 +622,25 @@ fn pit_check() -> Result<u32, PitFail> {
         }
         prev = Some(t);
         let el = pm_ahead(p0, u);
-        if blind || el >= PIT_CAP_PM || (el >= PIT_MIN_PM && peak >= 1100 && low < peak) {
+        if blind || el >= PIT_CAP_PM || (el >= PIT_MIN_PM && peak >= 1100 && low < peak && PH.site[site].judged.load(Ordering::Relaxed) >= PH_MIN_JUDGED) {
             break el;
         }
     };
     let ms = el / PIT_PM;
-    let seen = format!("mode {mode}, access {access}, its latched count {low}..{peak} over {ms} ms");
+    let own = PH.site[site].judged.load(Ordering::Relaxed);
+    let (judged, off, worst) = if site == PH_START { ph_figures(PH_START..=PH_START) } else { ph_figures(PH_ROUNDS..=PH_END) };
+    let mut seen = format!("mode {mode}, access {access}, its latched count {low}..{peak} over {ms} ms");
+    if off > 0 {
+        seen.push_str(&format!(", {off} of {judged} counts since the first off the phase an unwritten channel 0 keeps (by up to {worst})"));
+    }
     if !(mode & 3 == 2 || mode & 3 == 3) || access != 3 || above || blind {
         Err(PitFail::Setup(seen))
+    } else if off > 0 {
+        Err(PitFail::Off { seen, off, judged, worst, ms })
+    } else if own < PH_MIN_JUDGED {
+        Err(PitFail::Host(format!(
+            "in {ms} ms the test latched channel 0's count {latches} times and timed only {own} of them to within 10 us"
+        )))
     } else if peak < 1100 || low == peak {
         if longest >= PIT_SPAN_PM {
             Err(PitFail::Setup(seen))
@@ -447,15 +664,25 @@ const PIT_HOST: &str = "The machine running this kernel kept the test off the CP
 /// Set when a latch reads above 1193: channel 0 was reprogrammed mid-probe.
 static PIT_ABOVE: AtomicBool = AtomicBool::new(false);
 
-/// What the test reads right before a round's call, interrupts off.
+/// What the test reads right before a round's call, interrupts off: IRQ 0
+/// waiting, channel 0's latched count, and the PM read just after the latch.
 struct Before {
     waiting: bool,
     count: u16,
     pm: u32,
 }
 
+/// The latch is stamped by the PM timer on both sides and judged for phase
+/// (#297), a gate's every try included.
 fn before() -> Before {
-    quiet(|| Before { waiting: irq0_waiting(), count: pit_latch(), pm: pm() })
+    quiet(|| {
+        let waiting = irq0_waiting();
+        let t = pm();
+        let count = pit_latch();
+        let u = pm();
+        phase(PH_ROUNDS, t, count, u);
+        Before { waiting, count, pm: u }
+    })
 }
 
 /// Why a round is not judged: a PIT tick may have touched it.
@@ -475,11 +702,16 @@ enum Taint {
 /// between the latch and the look. A round `tally` declines is not looked
 /// at (`None`): it adds no interrupts-off window to the timing the row
 /// measures (sprint 8 #102; bundle 13 review item 5). Its count is still
-/// latched, so a channel 0 read above 1193 is still seen.
+/// latched, so a channel 0 read above 1193 is still seen. The latch is
+/// stamped by the PM timer on both sides and judged for phase (#297); the
+/// call's length is taken from the stamp after it, as before.
 fn after(t: Tid, s: u64, b: &Before, span: u32, tally: impl FnOnce() -> bool) -> (Option<Woke>, Option<Taint>) {
     quiet(|| {
+        let p0 = pm();
         let count = pit_latch();
-        let el = pm_ahead(b.pm, pm());
+        let p1 = pm();
+        phase(PH_ROUNDS, p0, count, p1);
+        let el = pm_ahead(b.pm, p1);
         let woke = if tally() { Some(after_wake(t, s)) } else { None };
         if count > 1193 || b.count > 1193 {
             PIT_ABOVE.store(true, Ordering::SeqCst);
@@ -860,7 +1092,8 @@ const QW_SKEW_PM: u32 = 358;
 /// latch bracketed by two PM reads. Up to 4 tries, until the two reads lie
 /// within `QW_SKEW_PM` (the first run of this code may be slow under QEMU,
 /// and a loaded host may keep the guest off the CPU between them); `None`
-/// for the latch when no try did, or when it read above 1193.
+/// for the latch when no try did, or when it read above 1193. The try taken
+/// is judged for phase (#297).
 fn window_end(t: Tid) -> (u64, Option<u16>, u32) {
     quiet(|| {
         let mut last = (0, None, 0);
@@ -877,6 +1110,7 @@ fn window_end(t: Tid) -> (u64, Option<u16>, u32) {
             // Not `pm_ahead`: a `b` that came back behind `a` reads as far
             // apart here, so that try is read again, never taken as one moment.
             if b.wrapping_sub(a) & 0xff_ffff <= QW_SKEW_PM {
+                phase(PH_WINDOWS, a, c, b);
                 return (s, Some(c), b);
             }
         }
@@ -945,20 +1179,28 @@ fn probe_pipe() {
         }
     };
     // Channel 0 as lab 06 left it, before any round is read by it (fail
-    // closed: a count this row cannot read judges nothing).
-    let span = match pit_check() {
-        Ok(s) => Some(s),
-        Err(PitFail::Setup(why)) => {
-            note(format_args!(
-                "{SLEEP_ID}: channel 0 of the PIT reads {why} (lab 06 leaves it in mode 2, low byte then high, reloading from 1193): this row tells a pipe call's own wakeup from the tick's by that count, and cannot"
-            ));
-            None
-        }
-        Err(PitFail::Host(why)) => {
-            note(format_args!("{SLEEP_ID}: before the probe's rounds, {why}. {PIT_HOST}"));
-            None
-        }
+    // closed: a count this row cannot read judges nothing). A refusal's line
+    // is kept and printed again after the rounds (below): printed here alone,
+    // the probe's own lines could push it out of the last 8 `#` lines the
+    // learner is shown (B37's F1).
+    let first = pit_check(PH_START);
+    let pit_start_line = match &first {
+        Ok(_) => String::new(),
+        Err(PitFail::Setup(why)) => format!(
+            "{SLEEP_ID}: channel 0 of the PIT reads {why} (lab 06 leaves it in mode 2, low byte then high, reloading from 1193): this row tells a pipe call's own wakeup from the tick's by that count, and cannot"
+        ),
+        Err(PitFail::Off { off, judged, worst, ms, .. }) if !PH_REARM_OK => format!(
+            "{SLEEP_ID}: before the probe's rounds, {off} of {judged} counts of channel 0 since the first are off the phase an unwritten channel 0 keeps (by up to {worst}, over {ms} ms): something wrote it after lab 06's irq::init, as a tick handler that sets the PIT on every tick does. Lab 06 sets it once, and this row tells a pipe call's own wakeup from the tick's by that count"
+        ),
+        Err(PitFail::Off { off, judged, worst, ms, .. }) => format!(
+            "{SLEEP_ID}: before the probe's rounds, {off} of {judged} counts of channel 0 since the first are off the phase an unwritten channel 0 keeps (by up to {worst}, over {ms} ms): something wrote it after lab 06's irq::init, and this row tells a pipe call's own wakeup from the tick's by that count"
+        ),
+        Err(PitFail::Host(why)) => format!("{SLEEP_ID}: before the probe's rounds, {why}. {PIT_HOST}"),
     };
+    if first.is_err() {
+        note(format_args!("{pit_start_line}"));
+    }
+    let span = first.ok();
     let pit_sane = span.is_some();
     let span = span.unwrap_or(PIT_PM);
     // The read end non-blocking, so this vehicle never sleeps on it.
@@ -1263,13 +1505,18 @@ fn probe_pipe() {
     // Channel 0 again, after every round: still counting as at the start,
     // so a round whose count stood still (a call shorter than one PIT input
     // clock) was clean, not a stopped channel.
-    let pit_after = pit_check();
+    // Its phase figures take in every latch since the start check's: the
+    // rounds', the windows' and its own.
+    let pit_after = pit_check(PH_END);
     match (pit_sane, &pit_after) {
-        (true, Err(PitFail::Setup(why))) => note(format_args!(
+        (true, Err(PitFail::Setup(why) | PitFail::Off { seen: why, .. })) => note(format_args!(
             "{SLEEP_ID}: after the probe's rounds, channel 0 of the PIT reads {why}; it read as lab 06 leaves it before them: it was reprogrammed while the pipe calls ran, and this row cannot tell a call's own wakeup from the tick's"
         )),
         (true, Err(PitFail::Host(why))) => note(format_args!("{SLEEP_ID}: after the probe's rounds, {why}. {PIT_HOST}")),
-        _ => {}
+        (true, Ok(_)) => {}
+        // The start check's refusal again, byte for byte: from here at most
+        // five lines follow before the row's result.
+        (false, _) => note(format_args!("{pit_start_line}")),
     }
     let pit_ok = pit_sane && pit_after.is_ok() && !PIT_ABOVE.load(Ordering::SeqCst);
     if PIT_ABOVE.load(Ordering::SeqCst) {
