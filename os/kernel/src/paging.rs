@@ -68,6 +68,7 @@ pub fn hhdm(pa: PhysAddr) -> VirtAddr {
     todo!("lab 08 task 1 — hhdm: the BootInfo's offset")
 }
 
+/// No Drop: whoever is done with a space frees its frames by hand, root included.
 pub struct AddressSpace {
     pml4: Frame,
 }

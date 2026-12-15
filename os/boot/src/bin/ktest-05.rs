@@ -20,7 +20,10 @@
 //! on the IST 1 stack and carry vector v, and every caller-saved register the
 //! handler overwrites must come back as it was — so a vector the run never
 //! named in advance needs real entry code, `set_handler`'s IST and a common
-//! entry that saves what a Rust handler may clobber. `fault.seam` has six
+//! entry that saves what a Rust handler may clobber; then (2026-12-14, G3754)
+//! it raises every other vector from 32 to 255 by its own `int`, each of which
+//! must reach its handler with its own number. `pf.cr2` also reads the Kill's
+//! rip (G3757). `fault.seam` has six
 //! cases, two pairs sharing an error code across the address halves.
 //! Each row that routes a trap to a handler (2026-10-28, sprint 4 #44c,
 //! G1612) registers a second handler, `decoy`, on another vector after the
@@ -264,7 +267,16 @@ ktest!("pf.cr2", fn pf_cr2(t: &mut TestCtx) {
     t.expect_eq("vector", VEC.load(Ordering::SeqCst), 14);
     t.note(format_args!("pf.cr2: CR2 read by the cockpit's own handler 0x{:016x}", CR2.load(Ordering::SeqCst)));
     match mm::last_kill() {
-        Some(k) => t.expect_eq("the fault address in mm::last_kill(): what idt::dispatch handed mm::fault from CR2, as mm::fault recorded it (neither may change it)", k.addr, addr),
+        Some(k) => {
+            t.expect_eq("the fault address in mm::last_kill(): what idt::dispatch handed mm::fault from CR2, as mm::fault recorded it (neither may change it)", k.addr, addr);
+            // The rip a real fault's Kill carries (2026-12-14, G3757): fault.seam
+            // holds mm::fault to the frame it is handed; this holds dispatch to
+            // handing it the trap's own frame.
+            let at = AT.load(Ordering::SeqCst);
+            if k.rip != at {
+                t.fail(format_args!("mm::fault was given rip {:#x}, not the faulting instruction's {at:#x}", k.rip));
+            }
+        }
         None => t.fail(format_args!("mm::last_kill is None after a page fault: mm::fault was never asked, or did not record its Kill")),
     }
     t.expect_eq("the frame's rip (the faulting instruction)", RIP.load(Ordering::SeqCst), AT.load(Ordering::SeqCst));
@@ -292,6 +304,39 @@ fn on_vector(tf: &mut TrapFrame) {
             out("r8") _, out("r9") _, out("r10") _, out("r11") _, options(nomem, nostack));
     }
 }
+
+/// The handler `idt.vector`'s sweep registers (2026-12-14, G3754): record the
+/// frame's vector, as `on_vector` does, and return.
+fn on_sweep(tf: &mut TrapFrame) {
+    HITS.fetch_add(1, Ordering::SeqCst);
+    VEC.store(tf.vector, Ordering::SeqCst);
+}
+
+/// One `int N` site per vector, so the sweep raises each gate by its own
+/// instruction; returns rsp before and after.
+fn raise<const N: u8>() -> (u64, u64) {
+    let (s0, s1): (u64, u64);
+    // SAFETY: gate N names a trampoline and `on_sweep` is registered for it, so
+    // the interrupt returns here; `int` at ring 0 needs no privilege, and every
+    // register the handler path may touch is declared clobbered.
+    unsafe { asm!("mov r12, rsp", "int {n}", "mov r13, rsp", n = const N, out("r12") s0, out("r13") s1, clobber_abi("C")) };
+    (s0, s1)
+}
+
+macro_rules! sixteen {
+    ($h:literal) => {
+        [raise::<{ $h * 16 }>, raise::<{ $h * 16 + 1 }>, raise::<{ $h * 16 + 2 }>, raise::<{ $h * 16 + 3 }>,
+         raise::<{ $h * 16 + 4 }>, raise::<{ $h * 16 + 5 }>, raise::<{ $h * 16 + 6 }>, raise::<{ $h * 16 + 7 }>,
+         raise::<{ $h * 16 + 8 }>, raise::<{ $h * 16 + 9 }>, raise::<{ $h * 16 + 10 }>, raise::<{ $h * 16 + 11 }>,
+         raise::<{ $h * 16 + 12 }>, raise::<{ $h * 16 + 13 }>, raise::<{ $h * 16 + 14 }>, raise::<{ $h * 16 + 15 }>]
+    };
+}
+
+/// `RAISE[n]` raises vector n; the sweep uses 32..=255.
+static RAISE: [[fn() -> (u64, u64); 16]; 16] = [
+    sixteen!(0), sixteen!(1), sixteen!(2), sixteen!(3), sixteen!(4), sixteen!(5), sixteen!(6), sixteen!(7),
+    sixteen!(8), sixteen!(9), sixteen!(10), sixteen!(11), sixteen!(12), sixteen!(13), sixteen!(14), sixteen!(15),
+];
 
 ktest!("idt.vector", fn idt_vector(t: &mut TestCtx) {
     let v = 32 + t.pick("idt.vector", 224);
@@ -404,6 +449,33 @@ ktest!("idt.vector", fn idt_vector(t: &mut TestCtx) {
         }
     }
     t.expect_eq("rsp after the handler", s1, s0);
+
+    // Every other vector from 32 to 255 (2026-12-14, G3754): v is one gate in
+    // 224, so an entry that pushes the wrong vector on some gates passed on the
+    // runs whose v missed them. Each is raised by its own `int`, after a handler
+    // goes on it; the APIC case above stays the one no instruction names.
+    if limit < 255 * 16 + 15 {
+        t.fail(format_args!("the IDT register's limit {limit:#x} stops before gate 255: the table has fewer than 256 gates"));
+        return;
+    }
+    for n in 32..=255u64 {
+        if n == v || n == other {
+            continue;
+        }
+        idt::set_handler(n as u8, on_sweep, 0);
+        let before = HITS.load(Ordering::SeqCst);
+        VEC.store(u64::MAX, Ordering::SeqCst);
+        let (s0, s1) = RAISE[(n / 16) as usize][(n % 16) as usize]();
+        let (hits, got) = (HITS.load(Ordering::SeqCst) - before, VEC.load(Ordering::SeqCst));
+        if hits != 1 || got != n {
+            t.fail(format_args!("int {n:#x} at ring 0 reached the handler as vector {got:#x} (or not at all): gate {n:#x}'s entry pushes the wrong vector or frame"));
+            return;
+        }
+        if s1 != s0 {
+            t.fail(format_args!("int {n:#x} at ring 0 came back with rsp {s1:#x}, not {s0:#x}: gate {n:#x}'s entry pushes the wrong vector or frame"));
+            return;
+        }
+    }
 });
 
 // ── idt.gates: the learner's table, decoded from what the CPU holds ────────

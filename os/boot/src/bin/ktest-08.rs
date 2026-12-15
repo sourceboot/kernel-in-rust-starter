@@ -2,6 +2,9 @@
 //! row builds its own `AddressSpace`, and any row that switches CR3 puts the
 //! bootloader's tables back before it returns. The vehicle walks the running
 //! tables itself, through the HHDM, to have an answer `translate` must match.
+//! A space has no `Drop` in this course (2026-12-14, G3753): the first row
+//! drops one and reads its root's count before any free of a root, and
+//! `pml4.fresh.alive` names a `Drop` that gave the root back.
 
 #![no_std]
 #![no_main]
@@ -10,6 +13,7 @@
 mod shim;
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::addr::{PhysAddr, VirtAddr};
 use kernel::bootinfo;
@@ -83,7 +87,37 @@ fn bytes(s: PageSize) -> u64 {
     }
 }
 
+/// Set when dropping an `AddressSpace` gave its PML4 frame back (2026-12-14,
+/// G3753). The course has no `Drop` for a space: the code done with one frees
+/// its frames by hand, the root included. The first row checks it before any
+/// free of a root; while it is set the vehicle's own frees of a root are
+/// skipped, so the rows score on their merits, and `pml4.fresh.alive` (the
+/// row about the space's ownership, printed last) fails by name.
+static DROPS: AtomicBool = AtomicBool::new(false);
+
+/// Builds a space, drops it, and reads its root's reference count: 0 means
+/// the drop gave the root back. A `Drop` that does anything else is the
+/// learner's own business.
+fn drop_check() {
+    let s = AddressSpace::new_kernel();
+    let r = s.root();
+    drop(s);
+    if frame::refs(Frame(r)) == 0 {
+        DROPS.store(true, Ordering::Relaxed);
+    } else {
+        frame::free(Frame(r));
+    }
+}
+
+/// Frees a space's root by hand, unless dropping the space gives it back.
+fn free_root(r: PhysAddr) {
+    if !DROPS.load(Ordering::Relaxed) {
+        frame::free(Frame(r));
+    }
+}
+
 ktest!("translate.huge", fn translate_huge(t: &mut TestCtx) {
+    drop_check();
     let a = AddressSpace::new_kernel();
     let bi = bootinfo::get().expect("the shim published the BootInfo");
     let stack = 0u8;
@@ -135,7 +169,7 @@ ktest!("translate.huge", fn translate_huge(t: &mut TestCtx) {
     } else {
         t.fail(format_args!("no frame for a PDPT"));
     }
-    frame::free(Frame(a.root()));
+    free_root(a.root());
 });
 
 ktest!("pml4.fresh.alive", fn pml4_fresh_alive(t: &mut TestCtx) {
@@ -181,7 +215,12 @@ ktest!("pml4.fresh.alive", fn pml4_fresh_alive(t: &mut TestCtx) {
     set_cr3(old);
     t.expect_eq("CR3 after activate", now & ADDR, root);
     t.expect_eq("a stack value read in the new space", seen, alive);
-    frame::free(Frame(PhysAddr(root)));
+    if DROPS.load(Ordering::Relaxed) {
+        t.fail(format_args!(
+            "`AddressSpace` frees its root when dropped. A space has no `Drop` in this course (see this lab's page): remove `impl Drop for AddressSpace` and free the root by hand when you are done with a space."
+        ));
+    }
+    free_root(PhysAddr(root));
 });
 
 ktest!("map.user.readback", fn map_user_readback(t: &mut TestCtx) {

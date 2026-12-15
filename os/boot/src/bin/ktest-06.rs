@@ -9,7 +9,9 @@
 //! ring's ORDER is graded by `kbd.fifo`: bursts of scancodes pushed with
 //! interrupts off and popped only once the whole burst is in. And `now_ns`
 //! hours into uptime is graded by `clock.hours`, which sets `TICKS` for one
-//! read with interrupts off and puts it back (2026-10-18, slice 3 vrow06).
+//! read with interrupts off and puts it back (2026-10-18, slice 3 vrow06),
+//! and since 2026-12-14 (G3756) reads again one tick later: one tick moves
+//! now_ns by one PIT period, which a clock in whole milliseconds does not.
 //! Forger round 1 (2026-10-21): `pic.eoi` also reads the master ISR inside
 //! one tick (auto-EOI reads clear), `kbd.fifo`'s full ring must hold 63 or
 //! 64, and `clock.monotonic` counts the IRQ 0 deliveries itself, through the
@@ -220,7 +222,12 @@ ktest!("pit.ticks", fn pit_ticks(t: &mut TestCtx) {
     }
     t.expect(mode & 3 == 2 || mode & 3 == 3, "channel 0 runs as a rate generator (mode 2) or square wave (mode 3)");
     t.expect_eq("channel 0's access mode (low byte, then high)", ((status >> 4) & 3) as u64, 3);
-    t.expect(peak <= 1193 && peak >= 1100, "channel 0 counts down from 1193 (1000 Hz)");
+    // The floor is 1170 (2026-12-14, G3755): a reload of 1150 ticks 3.7% fast, and
+    // at a floor of 1100 it passed this row while clock.monotonic's 2% slack
+    // refused it on some hosts and not others. Every honest boot measured peaks
+    // at 1193 (M2: 40 on the mini, 40 on lab-linux01, at rest and beside 10 busy
+    // loops); a reload of 1170-1192 is under 2% fast.
+    t.expect(peak <= 1193 && peak >= 1170, "channel 0 counts down from 1193 (1000 Hz)");
 });
 
 ktest!("pic.eoi", fn pic_eoi(t: &mut TestCtx) {
@@ -544,9 +551,10 @@ ktest!("clock.monotonic", fn clock_monotonic(t: &mut TestCtx) {
 /// clock.monotonic's margin over the PM timer: now_ns may lead it by
 /// 1/MONO_SLACK_DIV of the window plus MONO_SLACK_NS. Measured 2026-10-21
 /// (the mini, the rubric's comment on clock.monotonic has the numbers): an
-/// honest kernel reads 0.26–0.69 of PM time on the mini as its load rises,
-/// and about 0.99985 on Linux, where QEMU loses no ticks; 2 ms covers a
-/// tick merged at either end of the window.
+/// honest kernel reads 0.26–0.69 of PM time on the mini as its load rises;
+/// on lab-linux01 (2026-12-14, M2 of sprint 20 #314) 1.002–1.021 at rest and
+/// 0.40–1.03 beside 10 busy loops, a short window's last tick putting it
+/// above 1; 2 ms covers a tick merged at either end of the window.
 const MONO_SLACK_DIV: u64 = 50;
 const MONO_SLACK_NS: u64 = 2_000_000;
 
@@ -571,19 +579,26 @@ const MONO_PAUSE_US: u64 = 20_000;
 const U64_TICKS: u64 = 15_462_484;
 
 ktest!("clock.hours", fn clock_hours(t: &mut TestCtx) {
-    // One read of now_ns with TICKS set, interrupts off, to a count between
+    // A read of now_ns with TICKS set, interrupts off, to a count between
     // 16 and 100 million (4.4 to 27.8 hours at 1 kHz), chosen by the nonce —
     // every count past U64_TICKS — then TICKS put back. The answer is the
     // PIT's own period per tick: 1193 / 1,193,182 s, 999,847.47 ns, which a
     // rounded 1 ms per tick misses by 153 parts per million.
     let k = 16_000_000 + t.pick("clock.hours", 84_000_001);
-    let ns = quiet(|| {
+    // A second read at k + 1 ticks, in the same quiet section (2026-12-14,
+    // G3756): one tick moves now_ns by one PIT period, 999,847.47 ns, so an
+    // honest clock moves 999,847 or 999,848 and one that counts in whole
+    // milliseconds moves 0 or 1,000,000, whatever its error at k.
+    let (ns, next) = quiet(|| {
         let saved = TICKS.load(Ordering::Relaxed);
         TICKS.store(k, Ordering::Relaxed);
         let ns = time::now_ns();
+        TICKS.store(k + 1, Ordering::Relaxed);
+        let next = time::now_ns();
         TICKS.store(saved, Ordering::Relaxed);
-        ns
+        (ns, next)
     });
+    let d = next.wrapping_sub(ns) as i64;
     let want = (k as u128 * 1193 * 1_000_000_000 / 1_193_182) as u64;
     let ppm = (ns as i128 - want as i128) * 1_000_000 / want as i128;
     let tenths = want / 360_000_000_000;
@@ -628,6 +643,11 @@ ktest!("clock.hours", fn clock_hours(t: &mut TestCtx) {
         ));
     }
     t.expect(ns.abs_diff(want) <= want / 100_000, "now_ns at that count is the ticks times one PIT period (999,847.47 ns), to within 10 ppm");
+    if !(999_846..=999_849).contains(&d) {
+        t.fail(format_args!(
+            "now_ns moved {d} ns for one tick at {k} ticks: one tick is one PIT period, 999,847.47 ns, so a clock that counts in whole milliseconds moves 0 or 1,000,000"
+        ));
+    }
 });
 
 const WANT: [u8; 10] = [0x1f, 0x9f, 0x30, 0xb0, 0x18, 0x98, 0x18, 0x98, 0x14, 0x94];

@@ -5,8 +5,8 @@
 //! is where it settles. Plan `1..3` counts those rows; no `ok` line prints.
 //!
 //! What makes each row's needle exact (2026-10-18, BUILD-STATUS F1):
-//! - `panic.line`: the whole line — `panic: `, this file and the second
-//!   `bug_on!`'s line, its message — so `report` prints all four as given.
+//! - `panic.line`: the whole line from its start — `panic: `, this file and the
+//!   second `bug_on!`'s line, its message with a run-time argument (G3758, G3759).
 //! - `panic.dump.rip`: the course's linker script places the code of the
 //!   `kernel::panic` module first and starts the rest of the text at
 //!   0xffffffff80010000, so a `rip` taken in the panic code starts with
@@ -51,6 +51,6 @@ unsafe extern "C" fn _start() -> ! {
     ));
     // CR0.PE is set in long mode: at run time the first is false, the second true.
     kernel::bug_on!(cr0 & 1 == 0, "bug_on! fired with its condition false");
-    kernel::bug_on!(cr0 & 1 == 1, "the cockpit's deliberate bug_on");
+    kernel::bug_on!(cr0 & 1 == 1, "the cockpit's deliberate bug_on, {}", core::hint::black_box(54u32));
     kernel::hcf()
 }
