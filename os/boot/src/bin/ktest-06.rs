@@ -822,7 +822,78 @@ ktest!("kbd.echo.paced", fn kbd_echo(t: &mut TestCtx) {
     let (_, _, echo, e) = collect();
     t.expect(&echo[..e] == b"sboot", "the echoed keys spell the keys sent");
     t.expect(WANT.iter().skip(1).step_by(2).all(|&b| kbd::to_ascii(b).is_none()), "a break code types nothing");
+    // G3770 (2026-12-15, sprint 20 #314 kir run 2c): the five keys read four
+    // letters of the table, so a row that starts one scancode off still spelled
+    // `sboot`. The lesson's "Scancodes" figure is the table: each make code in
+    // its four rows and its four named keys types that byte, and the page says
+    // "None for everything else, break codes included" and names Shift and
+    // Control. Read here: those make codes, their break codes, and Shift and
+    // Control (0x1d, 0x2a, 0x36). Every other scancode is left unread.
+    let mut table = [(0u8, 0u8); 51];
+    let mut n = 0;
+    for (first, row) in [(0x02u8, &b"1234567890-="[..]), (0x10, &b"qwertyuiop[]"[..]), (0x1e, &b"asdfghjkl;'`"[..]), (0x2b, &b"\\zxcvbnm,./"[..])] {
+        for (i, &b) in row.iter().enumerate() {
+            table[n] = (first + i as u8, b);
+            n += 1;
+        }
+    }
+    for k in [(0x0e, 0x08), (0x0f, 0x09), (0x1c, 0x0a), (0x39, 0x20)] {
+        table[n] = k;
+        n += 1;
+    }
+    let mut first_wrong = None;
+    for &(sc, want) in &table[..n] {
+        let got = kbd::to_ascii(sc);
+        if got != Some(want) {
+            first_wrong = Some((sc, Some(want), got));
+            break;
+        }
+        let up = kbd::to_ascii(sc | 0x80);
+        if up.is_some() {
+            first_wrong = Some((sc | 0x80, None, up));
+            break;
+        }
+    }
+    if first_wrong.is_none() {
+        for sc in [0x1du8, 0x2a, 0x36] {
+            let got = kbd::to_ascii(sc);
+            if got.is_some() {
+                first_wrong = Some((sc, None, got));
+                break;
+            }
+        }
+    }
+    if let Some((sc, want, got)) = first_wrong {
+        let show = |v: Option<u8>| match v {
+            Some(b) if b.is_ascii_graphic() => Shown::Char(b),
+            Some(b) => Shown::Byte(b),
+            None => Shown::Nothing,
+        };
+        t.fail(format_args!(
+            "to_ascii({sc:#04x}) returned {}, where the lesson's set-1 table gives {}",
+            show(got),
+            show(want)
+        ));
+    }
+    t.expect(first_wrong.is_none(), "to_ascii gives every key of the lesson's set-1 table its byte, and nothing for its break codes, Shift and Control");
 });
+
+/// A byte as the failure line shows it: the character, its hex, or None.
+enum Shown {
+    Char(u8),
+    Byte(u8),
+    Nothing,
+}
+
+impl core::fmt::Display for Shown {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            Shown::Char(b) => write!(f, "'{}' ({b:#04x})", b as char),
+            Shown::Byte(b) => write!(f, "{b:#04x}"),
+            Shown::Nothing => f.write_str("None"),
+        }
+    }
+}
 
 fn prelude() {
     let (k, i, _) = shim::stacks();

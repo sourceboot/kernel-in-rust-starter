@@ -5,6 +5,10 @@
 //! A space has no `Drop` in this course (2026-12-14, G3753): the first row
 //! drops one and reads its root's count before any free of a root, and
 //! `pml4.fresh.alive` names a `Drop` that gave the root back.
+//! The pool is the usable memory from 1 MiB up clipped to 16 MiB, as labs 10,
+//! 12 and 13 hand it (2026-12-15, G3774): `map.user.readback` empties it to
+//! reach `NoMemory`, and an `alloc` that searches from the bottom every time
+//! takes time that grows with the square of the pool to empty it.
 
 #![no_std]
 #![no_main]
@@ -30,7 +34,8 @@ fn cr3() -> u64 {
 
 fn set_cr3(v: u64) {
     // SAFETY: only ever called with the CR3 this vehicle read at the start of
-    // the same row, whose tables are untouched.
+    // the same row, whose tables are untouched, or that CR3 with PWT and PCD
+    // (bits 3 and 4, cache controls) set.
     unsafe { asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags)) };
 }
 
@@ -148,6 +153,7 @@ ktest!("translate.huge", fn translate_huge(t: &mut TestCtx) {
     // bits read 0x1000. A walk that ignores PS reads physical page 1 as a PD,
     // so the probe picks a PD index whose entry there is not present: that walk
     // answers None instead of wandering. The space is never loaded.
+    let mut one_g = false;
     if let Some(p) = frame::alloc() {
         // SAFETY: physical page 1 is in the HHDM (measured), read only.
         let slot = (1..512usize).find(|&i| unsafe { hhdm::<u64>(0x1000).add(i).read_volatile() } & 1 == 0).unwrap_or(1);
@@ -163,11 +169,64 @@ ktest!("translate.huge", fn translate_huge(t: &mut TestCtx) {
         if got != want {
             t.fail(format_args!("translate({va:#x}) disagrees with the page tables"));
         }
+        one_g = got == want;
         // SAFETY: as above.
         unsafe { hhdm::<u64>(a.root().0).add(1).write_volatile(0) };
         frame::free(p);
     } else {
         t.fail(format_args!("no frame for a PDPT"));
+    }
+    // THE DICTATED READS (2026-12-15, sprint 20 #314 kir run 2b, G3776-G3778). Each
+    // is of a sentence on the page, and every address written here reads alike
+    // under a mask of bits 51-12 or 47-12, with bit 12 (PAT) clear in each PS entry:
+    // - G3777, task 1's "`addr` is bits 51–12 alone": an address above 4 GiB;
+    // - G3778, task 3's "stopping at a PS (`HUGE`) entry in the PDPT": a second
+    //   1 GiB page, at physical 5 GiB;
+    // - G3776, the lesson's "P present: without it the CPU ignores every other
+    //   bit": a not-present PDPT entry, and a not-present PD entry, each naming a
+    //   frame whose every entry is present and PS, so a walk that follows an entry
+    //   without asking P finds a page. The space is never loaded.
+    let hi = paging::Pte(1 << 40 | 1).addr().0;
+    if hi != 1 << 40 {
+        t.fail(format_args!("Pte(0x10000000001).addr() reads {hi:#x}, expected 0x10000000000: the address is bits 51-12 of the entry"));
+    }
+    if let (Some(p), Some(g), Some(h)) = (frame::alloc(), frame::alloc(), frame::alloc()) {
+        // SAFETY: three zeroed frames of ours and `a`'s PML4, none of them live.
+        unsafe {
+            for i in 0..512u64 {
+                hhdm::<u64>(g.0 .0).add(i as usize).write_volatile(i << 21 | 1 << 7 | 1);
+            }
+            hhdm::<u64>(p.0 .0).add(2).write_volatile(5 << 30 | 1 << 7 | 1);
+            hhdm::<u64>(p.0 .0).add(3).write_volatile(g.0 .0 | 0b10);
+            hhdm::<u64>(p.0 .0).add(4).write_volatile(h.0 .0 | 0b11);
+            hhdm::<u64>(h.0 .0).write_volatile(g.0 .0 | 0b10);
+            hhdm::<u64>(a.root().0).add(1).write_volatile(p.0 .0 | 1);
+        }
+        // Only once the first 1 GiB page translated: a walk that reads this PS
+        // entry as a table would read physical 5 GiB, which the HHDM does not map,
+        // and the fault would end the run before the row could say why.
+        let va = 1u64 << 39 | 2 << 30 | 0x1234_5678;
+        if one_g {
+            let want = walk_in(a.root().0, va).0;
+            let got = a.translate(VirtAddr(va)).map(|(pa, s)| (pa.0, bytes(s)));
+            t.note(format_args!("translate a 1 GiB page at physical 5 GiB {va:#x}: the tables say {}, translate says {}", Shown(want), Shown(got)));
+            if got != want {
+                t.fail(format_args!("translate({va:#x}) disagrees with the page tables: a 1 GiB page's address is its entry's base plus the offset"));
+            }
+        }
+        for (va, what) in [(1u64 << 39 | 3 << 30 | 0x5000, "PDPT"), (1u64 << 39 | 4 << 30 | 0x5000, "PD")] {
+            let got = a.translate(VirtAddr(va)).map(|(pa, s)| (pa.0, bytes(s)));
+            if got.is_some() {
+                t.fail(format_args!("translate({va:#x}) gives {}, but the {what} entry on its walk is not present: without P every other bit of an entry is ignored", Shown(got)));
+            }
+        }
+        // SAFETY: as above.
+        unsafe { hhdm::<u64>(a.root().0).add(1).write_volatile(0) };
+        frame::free(p);
+        frame::free(g);
+        frame::free(h);
+    } else {
+        t.fail(format_args!("no frames for the tables"));
     }
     free_root(a.root());
 });
@@ -185,6 +244,11 @@ ktest!("pml4.fresh.alive", fn pml4_fresh_alive(t: &mut TestCtx) {
     // SAFETY: the running PML4 through the HHDM; entry 255 is empty (the
     // bootloader maps nothing below the upper half) and `mk` is ours, zeroed.
     unsafe { hhdm::<u64>(old & ADDR).add(255).write_volatile(mk.0 .0 | 1) };
+    // G3779 (2026-12-15): CR3's cache controls, PWT and PCD (bits 3 and 4), are
+    // set while new_kernel runs; task 2 finds the running PML4 through "CR3's
+    // frame, masked". No learner code writes CR3 here, and the row puts it back.
+    set_cr3(old | 0x18);
+    t.note(format_args!("pml4.fresh.alive: new_kernel runs with CR3 {:#x}, PWT and PCD set", old | 0x18));
     let a = AddressSpace::new_kernel();
     // SAFETY: as above.
     unsafe { hhdm::<u64>(old & ADDR).add(255).write_volatile(0) };
@@ -206,6 +270,13 @@ ktest!("pml4.fresh.alive", fn pml4_fresh_alive(t: &mut TestCtx) {
     }
     t.expect_eq("user-half PML4 entries present in a fresh space", user, 0);
     t.expect_eq("kernel-half PML4 entries that differ from the running ones", differ, 0);
+    // A kernel half that differs is not loaded (2026-12-15, G3779): the switch
+    // would reset the machine before this row could say why.
+    if differ != 0 {
+        t.fail(format_args!("the new PML4's kernel half is not the running one's, so the row does not switch CR3 to it"));
+        free_root(PhysAddr(root));
+        return;
+    }
     a.activate();
     let now = cr3();
     t.note(format_args!("pml4.fresh.alive: CR3 {old:#x} -> {now:#x}, and this line printed from the new space"));
@@ -263,6 +334,34 @@ ktest!("map.user.readback", fn map_user_readback(t: &mut TestCtx) {
     }
     a.unmap(uva);
     a.unmap(kva);
+    // G3773 (2026-12-15): task 4's "write the leaf with the caller's flags plus
+    // `PRESENT`", with flags that lack it.
+    let nva = VirtAddr(3 << 39 | 0x3000);
+    t.expect(a.map(nva, g, flags::WRITE).is_ok(), "map with flags WRITE alone returns Ok");
+    let leaf = walk_in(a.root().0, nva.0).1[3];
+    if leaf & flags::PRESENT == 0 {
+        t.fail(format_args!("map({:#x}, flags WRITE) wrote the leaf {leaf:#x}, not present: the leaf is the caller's flags plus PRESENT", nva.0));
+    }
+    a.unmap(nva);
+    // G3775 (2026-12-15): task 3's "`None` for a page that is not mapped", and the
+    // lesson's "`unmap` and `entry_mut` take the same walk but make no tables":
+    // a page beside a mapped one whose tables exist, and a page under PML4
+    // entry 2, which this space leaves empty.
+    let beside = VirtAddr(3 << 39 | 0x4000);
+    let r = a.unmap(beside).map(|f| f.0 .0);
+    if let Some(got) = r {
+        t.fail(format_args!("unmap({:#x}) returned frame {got:#x}, but no page is mapped there: it returns None", beside.0));
+    }
+    let empty = VirtAddr(2 << 39 | 0x7000);
+    let none = a.unmap(empty).is_none();
+    t.expect(none, "unmap of a page under an empty PML4 entry returns None");
+    let none = a.entry_mut(empty).is_none();
+    t.expect(none, "entry_mut of a page under an empty PML4 entry returns None");
+    // SAFETY: `a`'s PML4 frame, read through the HHDM.
+    let e2 = unsafe { hhdm::<u64>(a.root().0).add(2).read_volatile() };
+    if e2 != 0 {
+        t.fail(format_args!("after unmap and entry_mut of {:#x}, PML4 entry 2 reads {e2:#x}: they take map's walk but make no tables", empty.0));
+    }
     // Huge pages at a PML4 index this run picks in 4..64 (below `va`'s 64..96,
     // clear of 1 and 3): a 2 MiB page at PDPT[0] -> PD[0] and a 1 GiB page at
     // PDPT[1], built by the row in this space before it is ever loaded, and
@@ -392,7 +491,76 @@ ktest!("map.user.readback", fn map_user_readback(t: &mut TestCtx) {
     frame::free(f);
     frame::free(g);
     frame::free(k);
+    no_memory(t, &mut a);
 });
+
+/// Frames the drain may take before it calls the pool endless: the pool
+/// (`POOL_BYTES` from 1 MiB up) holds 4096.
+const DRAIN_MAX: u64 = 1 << 16;
+
+/// G3774 (2026-12-15): the lesson's "`NoMemory` when the allocator is empty — a
+/// refusal, never a panic", and task 4's "`NoMemory` when `alloc` is empty".
+/// Takes a frame to map, empties the pool through `frame::alloc` (lab 07's
+/// "Return `None` once no frame is free"), holding each frame it took in a list
+/// written into the frames themselves, then maps a page under PML4 entry 2,
+/// which this space leaves empty, so `map` needs a new table and there is none.
+/// It wants `Err(NoMemory)`, gives every frame back, and maps the same page
+/// again: the kernel still works. How many frames are left, and whether a
+/// failed `map` kept a table, are not read: the page gives neither.
+fn no_memory(t: &mut kernel::ktap::TestCtx, a: &mut AddressSpace) {
+    let Some(h) = frame::alloc() else {
+        t.fail(format_args!("no frame to map before emptying the pool"));
+        return;
+    };
+    let mut head = 0u64;
+    let mut n = 0u64;
+    while n < DRAIN_MAX {
+        let Some(fr) = frame::alloc() else { break };
+        // SAFETY: a frame just handed to us, written through the HHDM.
+        unsafe { hhdm::<u64>(fr.0 .0).write_volatile(head) };
+        head = fr.0 .0;
+        n += 1;
+    }
+    let dry = n < DRAIN_MAX;
+    let va = VirtAddr(2 << 39 | 0x9000);
+    // Said before the call (kir run 2e): a map that panics or waits here ends
+    // the run, and this line is then the last that says what it was asked.
+    let r = if dry {
+        t.note(format_args!(
+            "map.user.readback: the pool is empty (it ran dry after {n} frames); mapping {:#x} needs a new table, so map should return NoMemory",
+            va.0
+        ));
+        Some(a.map(va, h, flags::PRESENT | flags::WRITE))
+    } else {
+        t.fail(format_args!("alloc still handed out frames after {DRAIN_MAX} from a 16 MiB pool: it never returns None"));
+        None
+    };
+    while head != 0 {
+        // SAFETY: a frame of the drain's list, read through the HHDM.
+        let next = unsafe { hhdm::<u64>(head).read_volatile() };
+        frame::free(Frame(PhysAddr(head)));
+        head = next;
+    }
+    match r {
+        Some(Err(MapError::NoMemory)) | None => {}
+        Some(Err(e)) => {
+            let e = if e == MapError::HugePage { "HugePage" } else { "AlreadyMapped" };
+            t.fail(format_args!("map({:#x}) with the pool empty returned {e}: an empty allocator is NoMemory", va.0));
+        }
+        Some(Ok(())) => t.fail(format_args!("map({:#x}) with the pool empty returned Ok, though PML4 entry 2 is empty and a table needs a frame: it returns NoMemory", va.0)),
+    }
+    if !dry {
+        frame::free(h);
+        return;
+    }
+    let again = a.map(va, h, flags::PRESENT | flags::WRITE);
+    t.expect(again.is_ok(), "with every frame given back, map of the same page returns Ok");
+    if again.is_ok() {
+        t.expect(a.translate(va) == Some((h.0, PageSize::Size4K)), "translate finds that page's frame");
+        t.expect(a.unmap(va) == Some(h), "unmap returns that page's frame");
+    }
+    frame::free(h);
+}
 
 ktest!("pte.cow.reserved", fn pte_cow_reserved(t: &mut TestCtx) {
     t.expect_eq("flags::COW", flags::COW, 1 << 9);
@@ -422,12 +590,47 @@ ktest!("pte.cow.reserved", fn pte_cow_reserved(t: &mut TestCtx) {
     frame::free(f);
 });
 
+/// The usable memory at or above 1 MiB that this vehicle hands
+/// `frame::init`: far more than any row here takes, far less than the
+/// machine has (128 MiB). `map.user.readback` empties the pool through
+/// `frame::alloc` (G3774), and an allocator that searches from the bottom
+/// every time takes time that grows with the square of the pool to do it.
+const POOL_BYTES: u64 = 16 << 20;
+const ONE_MIB: u64 = 1 << 20;
+
+/// `map` with its usable memory at or above 1 MiB cut to `POOL_BYTES`, in
+/// address order: a region past the budget is cut short or dropped. The rest
+/// of the map is passed as it is. (ktest-10's, byte for byte.)
+fn clipped(map: &[bootinfo::MemRegion], out: &mut [bootinfo::MemRegion; bootinfo::MEMMAP_MAX]) -> usize {
+    let mut left = POOL_BYTES;
+    let mut n = 0;
+    for r in map {
+        let mut r = *r;
+        if r.kind == 0 && r.base + r.len > ONE_MIB {
+            let low = ONE_MIB.saturating_sub(r.base).min(r.len);
+            let high = (r.len - low).min(left);
+            left -= high;
+            r.len = low + high;
+            if r.len == 0 {
+                continue;
+            }
+        }
+        if n < out.len() {
+            out[n] = r;
+            n += 1;
+        }
+    }
+    n
+}
+
 fn prelude() {
     let (k, i, _) = shim::stacks();
     kernel::gdt::init(k, i);
     kernel::idt::init();
     let bi = bootinfo::get().expect("the shim published the BootInfo");
-    frame::init(bi.memmap(), bi.kernel_range());
+    let mut map = [bi.memmap()[0]; bootinfo::MEMMAP_MAX];
+    let n = clipped(bi.memmap(), &mut map);
+    frame::init(&map[..n], bi.kernel_range());
 }
 
 #[no_mangle]

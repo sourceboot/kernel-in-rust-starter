@@ -35,6 +35,11 @@
 //! after it through the learner's `serial::write_str`, and the rubric's
 //! serial row `int3.reported` needs both marks and lacks them side by side.
 //! This file never reads COM1.
+//! After `# sboot end` (2026-12-15, G3767) `_start` raises one `ud2` with no
+//! handler registered for vector 6: the learner's default reports it on the
+//! serial line and halts, and the rubric's serial row `fault.default` and its
+//! `settle` both read the report's fixed start, `(vector 6) error=`. So
+//! `_start` runs the cockpit's steps itself instead of `run_and_halt_after`.
 
 #![no_std]
 #![no_main]
@@ -62,6 +67,9 @@ static CR2: AtomicU64 = AtomicU64::new(0);
 static RESUME: AtomicU64 = AtomicU64::new(0);
 static AT: AtomicU64 = AtomicU64::new(0);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// RFLAGS.DF (bit 10) as `on_vector` found it, before anything else it does
+/// (2026-12-15, G3768).
+static DF: AtomicU64 = AtomicU64::new(0);
 /// The local APIC's EOI register while `idt.vector` has the APIC mapped, else 0.
 static APIC_EOI: AtomicU64 = AtomicU64::new(0);
 /// Traps that reached `decoy` (2026-10-28, G1612).
@@ -287,6 +295,10 @@ ktest!("pf.cr2", fn pf_cr2(t: &mut TestCtx) {
 /// The handler `idt.vector` registers: record the frame, then overwrite every
 /// caller-saved register, as any Rust handler is free to.
 fn on_vector(tf: &mut TrapFrame) {
+    let fl: u64;
+    // SAFETY: reads RFLAGS through the stack and changes no flag.
+    unsafe { asm!("pushfq", "pop {}", out(reg) fl, options(nomem, preserves_flags)) };
+    DF.store(fl & (1 << 10), Ordering::SeqCst);
     HITS.fetch_add(1, Ordering::SeqCst);
     VEC.store(tf.vector, Ordering::SeqCst);
     RIP.store(tf.rip, Ordering::SeqCst);
@@ -345,6 +357,10 @@ ktest!("idt.vector", fn idt_vector(t: &mut TestCtx) {
     // A second handler on another vector, registered after v's (2026-10-28,
     // G1612): the interrupt on v must still reach v's.
     let other = if v == 255 { 32 } else { v + 1 };
+    // G3769 (2026-12-15, kir run 2d): the decoy's gate holds IST 1 first, set
+    // through set_handler itself, so a set_handler that ORs the IST in and never
+    // clears it reads 1 below, not the 0 a fresh gate already holds.
+    idt::set_handler(other as u8, decoy, 1);
     idt::set_handler(other as u8, decoy, 0);
     let decoys = DECOY_HITS.load(Ordering::SeqCst);
     let mut d = Dtr { limit: 0, base: 0 };
@@ -358,6 +374,16 @@ ktest!("idt.vector", fn idt_vector(t: &mut TestCtx) {
     // SAFETY: the IDTR names a live table that holds gate v; reading it has no effect.
     let lo = unsafe { core::ptr::read_volatile((base as *const u64).add(2 * v as usize)) };
     t.expect_eq("the gate's IST index after set_handler(v, f, 1)", (lo >> 32) & 7, 1);
+    // G3769 (2026-12-15): task 3's "rewrite that vector's gate with the new IST
+    // index" — `other` was registered with IST 0.
+    if limit >= other * 16 + 15 {
+        // SAFETY: as above, for gate `other`.
+        let lo = unsafe { core::ptr::read_volatile((base as *const u64).add(2 * other as usize)) };
+        let ist = (lo >> 32) & 7;
+        if ist != 0 {
+            t.fail(format_args!("gate {other}'s IST index reads {ist} after set_handler({other}, f, 0): set_handler writes the gate with the IST it is given"));
+        }
+    }
 
     // The vector is raised by the local APIC, not by `int`: nothing in the
     // instruction stream names it, so only the gate's own entry knows it.
@@ -399,17 +425,22 @@ ktest!("idt.vector", fn idt_vector(t: &mut TestCtx) {
     }
     APIC_EOI.store(win + 0xb0, Ordering::SeqCst);
     let before = HITS.load(Ordering::SeqCst);
+    DF.store(0, Ordering::SeqCst);
     let mut r = [0u64; 13];
     let (s0, s1): (u64, u64);
     // SAFETY: the pending interrupt arrives inside the window of 3-byte NOPs
     // (whose last byte, 0x00, names no vector 32..=255), runs the handler
     // registered above and returns; interrupts are off again after. Every
-    // register it may touch is named.
+    // register it may touch is named. The direction flag is set from just
+    // before the `sti` to just after the `cli` (2026-12-15, G3768): in that
+    // span only the window's NOPs run here, and the interrupt's whole path
+    // (the gate's trampoline, the common entry, `dispatch`, `on_vector`) is
+    // the learner's; the block ends with DF clear, as Rust's asm! requires.
     unsafe {
         asm!("lea {s1}, [rip + 2f]", "mov [rip + {lo}], {s1}", "lea {s1}, [rip + 3f]", "mov [rip + {hi}], {s1}",
-            "mov {s0}, rsp", "sti", "2:",
+            "mov {s0}, rsp", "std", "sti", "2:",
             ".byte 0x0f, 0x1f, 0x00", ".byte 0x0f, 0x1f, 0x00", ".byte 0x0f, 0x1f, 0x00", ".byte 0x0f, 0x1f, 0x00",
-            "3:", "cli", "mov {s1}, rsp",
+            "3:", "cli", "cld", "mov {s1}, rsp",
             lo = sym WIN_LO, hi = sym WIN_HI, s0 = out(reg) s0, s1 = out(reg) s1,
             inout("rax") 0x2222_0000_0000_00a0u64 => r[0], inout("rcx") 0x2222_0000_0000_00c0u64 => r[1],
             inout("rdx") 0x2222_0000_0000_00d0u64 => r[2], inout("rsi") 0x2222_0000_0000_0050u64 => r[3],
@@ -449,6 +480,11 @@ ktest!("idt.vector", fn idt_vector(t: &mut TestCtx) {
         }
     }
     t.expect_eq("rsp after the handler", s1, s0);
+    // G3768 (2026-12-15): the lesson's "Before the call it runs `cld`: the
+    // System V ABI promises every function a clear direction flag".
+    if HITS.load(Ordering::SeqCst) != before && DF.load(Ordering::SeqCst) != 0 {
+        t.fail(format_args!("the handler ran with the direction flag set (RFLAGS bit 10), as the interrupted code had it: the common entry runs `cld` before it calls Rust"));
+    }
 
     // Every other vector from 32 to 255 (2026-12-14, G3754): v is one gate in
     // 224, so an entry that pushes the wrong vector on some gates passed on the
@@ -664,5 +700,14 @@ fn prelude() {
 #[no_mangle]
 unsafe extern "C" fn _start() -> ! {
     let _bi = shim::boot_info();
-    kernel::ktap::run_and_halt_after(prelude)
+    // `run_and_halt_after`'s steps, then the default's report (G3767).
+    kernel::serial::init();
+    kernel::ktap::begin(kernel::ktap::tests().len());
+    prelude();
+    kernel::ktap::run_all();
+    kernel::ktap::end();
+    // SAFETY: `ud2` raises #UD and touches no memory; nothing registered
+    // vector 6, so the learner's default reports it and halts.
+    unsafe { asm!("ud2", options(nomem, nostack)) };
+    kernel::ktap::halt()
 }

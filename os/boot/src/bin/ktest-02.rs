@@ -22,9 +22,47 @@ ktest!("serial.scratch", fn scratch(t: &mut TestCtx) {
     t.expect_eq("scratch readback (inverted)", serial::in8(COM1 + 7) as u64, 0xA5);
 });
 
+// The vehicle's own port I/O, never the learner's in8/out8 (G1736: a learner in8
+// could answer for the device). Used only to read back what `init` left.
+fn port_in(port: u16) -> u8 {
+    let v: u8;
+    // SAFETY: a port read touches no memory; the vehicle reads COM1's registers only.
+    unsafe { core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack, preserves_flags)) };
+    v
+}
+fn port_out(port: u16, v: u8) {
+    // SAFETY: a port write touches no memory; the vehicle writes only COM1's line
+    // control, and only to open the divisor latch and put the learner's value back.
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") v, options(nomem, nostack, preserves_flags)) };
+}
+
 // After write_byte returns, the transmitter must actually have drained:
 // THRE (bit 5) and TEMT (bit 6) both set once the line goes idle.
+// THE BRING-UP, READ BACK (2026-12-14, sprint 20 #314 kir run 2a, G3762): QEMU's UART
+// transmits with any line control, divisor or IER, so an empty `init` scored full. The
+// vehicle reads IER, line control and the divisor latch through its own `in`/`out`,
+// and puts line control back exactly as `init` left it, so every later byte goes out
+// as the learner set the port up. Read: IER 0; line control 0x03 under the mask 0xcf
+// (8N1 with DLAB clear and no break; bits 4-5 choose a parity nobody enabled); a
+// divisor that is not 0 (the page names 1 as the usual choice, not the only one).
+// The FIFOs are not read: FCR is write-only, and a driver with them off loses no byte
+// (tests/honest/kernel-in-rust/02-glass-cockpit/cases/fifo-off, G1102).
 ktest!("serial.lsr.idle", fn lsr_idle(t: &mut TestCtx) {
+    let lcr = port_in(COM1 + 3);
+    port_out(COM1 + 3, lcr & 0x7f);
+    let ier = port_in(COM1 + 1);
+    port_out(COM1 + 3, lcr | 0x80);
+    let div = port_in(COM1) as u16 | (port_in(COM1 + 1) as u16) << 8;
+    port_out(COM1 + 3, lcr);
+    if ier != 0 {
+        t.fail(format_args!("the interrupt enable register reads {ier:#04x} after init, expected 0: every UART interrupt off"));
+    }
+    if lcr & 0xcf != 0x03 {
+        t.fail(format_args!("line control reads {lcr:#04x} after init, expected 0x03: the 8N1 frame with DLAB clear"));
+    }
+    if div == 0 {
+        t.fail(format_args!("the baud divisor reads 0 after init: set one through DLAB (1 is 115,200 baud)"));
+    }
     serial::write_str("# lsr probe\n");
     t.expect_eq("LSR & 0x60 after drain", (serial::in8(COM1 + 5) & 0x60) as u64, 0x60);
 });

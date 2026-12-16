@@ -25,6 +25,20 @@
 //! start, into a frame someone holds is refused, whichever way the pool
 //! hands frames out. `frames.alloc.count` also fills each frame it takes
 //! and checks the earlier ones after every later alloc. Both are that row's.
+//!
+//! The map is rewritten before `frame::init` sees it (G3771, 2026-12-15,
+//! sprint 20 #314 kir run 2c): Limine's usable entries all start and end on
+//! 4 KiB boundaries, and the one that starts at 1 MiB starts exactly there, so
+//! a pool that rounded a range outward, or dropped an entry beginning below
+//! 1 MiB, counted the same frames as the page's. `rewrite` cuts the largest
+//! usable entry at or above 1 MiB in two around a hole of three frames, ends
+//! both halves and starts the second off a 4 KiB boundary (the lesson: "round
+//! each usable range inward anyway: its start up, its end down"), and moves
+//! the start of the entry at 1 MiB, if there is one, 2 KiB below it (task 1:
+//! "take the whole frames at or above 1 MiB of every kind-0 entry (an entry may begin below it)"). Every frame
+//! it still calls usable is usable in the real map, and every read here, the
+//! recount and the survey's, reads the rewritten map. `frames.free.drop` asks
+//! `refs` about four addresses that are not frames of the pool (G3772).
 
 #![no_std]
 #![no_main]
@@ -33,7 +47,7 @@
 mod shim;
 
 use kernel::addr::{PhysAddr, PAGE_SIZE};
-use kernel::bootinfo::{self, BootInfo};
+use kernel::bootinfo::{self, BootInfo, MemRegion};
 use kernel::frame::{self, Frame};
 use kernel::ktest;
 use kernel::sync::SpinLock;
@@ -53,7 +67,60 @@ fn ptr(f: Frame) -> *mut u64 {
 }
 
 fn kind_at(pa: u64) -> Option<u32> {
-    bi().memmap().iter().find(|r| pa >= r.base && pa < r.base + r.len).map(|r| r.kind)
+    let m = MAP.lock();
+    m.map[..m.n].iter().find(|r| pa >= r.base && pa < r.base + r.len).map(|r| r.kind)
+}
+
+/// The map `frame::init` was handed: the BootInfo's, rewritten (the header).
+struct Map {
+    map: [MemRegion; bootinfo::MEMMAP_MAX],
+    n: usize,
+    /// The first frame of the hole cut in the largest entry (0: no cut).
+    hole: u64,
+    /// Where the entry at 1 MiB now starts (0: none started there).
+    low: u64,
+}
+
+const NO_REGION: MemRegion = MemRegion { base: 0, len: 0, kind: 0, _pad: 0 };
+static MAP: SpinLock<Map> = SpinLock::new(Map { map: [NO_REGION; bootinfo::MEMMAP_MAX], n: 0, hole: 0, low: 0 });
+
+/// Where the hole starts, from the start of the entry it is cut in.
+const CUT: u64 = 8 << 20;
+
+fn rewrite(src: &[MemRegion], m: &mut Map) {
+    let big = src
+        .iter()
+        .filter(|r| r.kind == 0 && r.base >= ONE_MIB && r.len >= 2 * CUT)
+        .max_by_key(|r| r.len)
+        .map(|r| r.base);
+    for r in src {
+        let mut r = *r;
+        if r.kind == 0 && r.base == ONE_MIB {
+            // Starts 2 KiB below 1 MiB: the frame there is not the pool's.
+            m.low = ONE_MIB - 0x800;
+            r.len += r.base - m.low;
+            r.base = m.low;
+        }
+        if r.kind == 0 && Some(r.base) == big.map(|b| if b == ONE_MIB { m.low } else { b }) {
+            let b = if r.base < ONE_MIB { ONE_MIB } else { r.base };
+            let end = r.base + r.len;
+            // [.., b + CUT + 0x456), then a hole, then [b + CUT + 2 frames + 0x123, end - 0x800).
+            let first = MemRegion { len: b + CUT + 0x456 - r.base, ..r };
+            let second = MemRegion { base: b + CUT + 2 * PAGE_SIZE + 0x123, len: end - 0x800 - (b + CUT + 2 * PAGE_SIZE + 0x123), ..r };
+            m.hole = b + CUT;
+            for x in [first, second] {
+                if m.n < m.map.len() {
+                    m.map[m.n] = x;
+                    m.n += 1;
+                }
+            }
+            continue;
+        }
+        if m.n < m.map.len() {
+            m.map[m.n] = r;
+            m.n += 1;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +328,8 @@ ktest!("frames.total", fn frames_total(t: &mut TestCtx) {
     let k = bi.kernel_range();
     let mut want = 0u64;
     let mut kinds = [0u32; 8];
-    for r in bi.memmap() {
+    let m = MAP.lock();
+    for r in &m.map[..m.n] {
         kinds[(r.kind as usize).min(7)] += 1;
         if r.kind != 0 {
             continue;
@@ -276,7 +344,13 @@ ktest!("frames.total", fn frames_total(t: &mut TestCtx) {
             pa += PAGE_SIZE;
         }
     }
-    t.note(format_args!("memmap: {} entries; by kind 0..7: {:?}; kernel image [{:#x}, {:#x})", bi.memmap().len(), kinds, k.start.0, k.end.0));
+    t.note(format_args!("memmap: {} entries; by kind 0..7: {:?}; kernel image [{:#x}, {:#x})", m.n, kinds, k.start.0, k.end.0));
+    t.note(format_args!(
+        "memmap: rewritten before frame::init: {}; {}",
+        if m.hole != 0 { "a usable entry cut in two around [hole, hole + 3 frames), its ends and the second start off 4 KiB" } else { "no usable entry of 16 MiB at or above 1 MiB to cut" },
+        if m.low != 0 { "the usable entry at 1 MiB starts 2 KiB below it" } else { "no usable entry started at 1 MiB" }
+    ));
+    drop(m);
     let st = frame::stats();
     t.note(format_args!("frames.total: the pool says {}, the memory map says {}", st.total, want));
     t.expect_eq("total frames (usable, at or above 1 MiB, outside the kernel image)", st.total as u64, want);
@@ -399,6 +473,33 @@ ktest!("frames.free.drop", fn frames_free_drop(t: &mut TestCtx) {
     frame::free(f);
     t.expect_eq("count after the last free", frame::refs(f) as u64, 0);
     t.expect_eq("free after the last free", frame::stats().free as u64, before.free as u64);
+    // G3772 (2026-12-15, sprint 20 #314 kir run 2c): task 3, "`refs` returns
+    // the count, and 0 for an address that is not a frame of the pool". Four
+    // such addresses: below 1 MiB, the kernel image's first frame, the hole
+    // the rewritten map cut (inside the pool's span), the first frame past
+    // the highest usable byte. The page asks nothing of `refs` on an
+    // address that is not 4 KiB aligned, so none is read.
+    let (hole, top) = {
+        let m = MAP.lock();
+        let top = m.map[..m.n].iter().filter(|r| r.kind == 0).map(|r| r.base + r.len).max().unwrap_or(0);
+        (m.hole, PhysAddr(top).align_up().0)
+    };
+    let kstart = bi().kernel_range().start.align_down().0;
+    let mut outside = [(0x9_f000u64, "below 1 MiB"), (kstart, "the kernel image's first frame"), (hole + PAGE_SIZE, "a frame of the hole cut in the memory map, inside the pool's span"), (top, "the first frame past the highest usable byte")];
+    if hole == 0 {
+        outside[2] = (0x9_e000, "below 1 MiB"); // no cut: a second address below 1 MiB
+    }
+    let mut wrong = None;
+    for &(pa, what) in &outside {
+        let r = frame::refs(Frame(PhysAddr(pa)));
+        if r != 0 && wrong.is_none() {
+            wrong = Some((pa, what, r));
+        }
+    }
+    if let Some((pa, what, r)) = wrong {
+        t.fail(format_args!("refs({pa:#x}) returned {r}, where that address is not a frame of the pool ({what}): refs is 0 for it"));
+    }
+    t.expect(wrong.is_none(), "refs is 0 for an address that is not a frame of the pool");
 });
 
 ktest!("frames.stats.moves", fn frames_stats_moves(t: &mut TestCtx) {
@@ -432,7 +533,14 @@ fn prelude() {
     kernel::gdt::init(k, i);
     kernel::idt::init();
     let bi = bi();
-    frame::init(bi.memmap(), bi.kernel_range());
+    let mut m = MAP.lock();
+    rewrite(bi.memmap(), &mut m);
+    let n = m.n;
+    // A copy on the stack: init may hold the map for as long as it likes.
+    let mut map = [NO_REGION; bootinfo::MEMMAP_MAX];
+    map[..n].copy_from_slice(&m.map[..n]);
+    drop(m);
+    frame::init(&map[..n], bi.kernel_range());
 }
 
 #[no_mangle]
