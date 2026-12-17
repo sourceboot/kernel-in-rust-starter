@@ -16,7 +16,8 @@
 //! while the learner's fault hook was armed. It can also refuse writes
 //! itself — every write after the first commit header lands — which is how
 //! row 1 stops the machine between the commit and the install without the
-//! learner's hook.
+//! learner's hook, and every write at all, which is how row 8 cuts off a
+//! commit when the allocator reads no free block.
 //!
 //! The operation (rows 1–6): one transaction this file opens with the
 //! learner's `log::begin_op`, holding `create` of `/tmp/<name>` and a
@@ -84,13 +85,21 @@
 //!     are errors that write nothing (fix rounds 2-4). Then
 //!     the disk, after a remount (a cold cache): one `write_at` that grows
 //!     `/tmp/hdr` by a block, with `Wrap` refusing the first read of a block
-//!     this file's walk says is free — the allocator has already taken the
-//!     bit and moved the counts when it reads the new block, so `Ext2::op`'s
-//!     body fails part-way; `write_at` must fail, no write reaches the drive,
+//!     this file's walk says is free — an allocator that reads its new block
+//!     has already taken the bit and moved the counts when it reads it, so
+//!     `Ext2::op`'s body fails part-way. An allocator need not read a block
+//!     it zeroes whole (G4578, 2026-12-16): when that `write_at` reads no
+//!     free block and writes all its bytes, with the free maps agreeing with
+//!     the tree, a second `write_at` grows `/tmp/hdr` by another block with
+//!     `Wrap` refusing every write itself, so the operation fails part-way at
+//!     its commit, after its body took the bit (a commit refused before its
+//!     header reads its buffers back, lab 18's `op` answers the commit's
+//!     errno). Either way `write_at` must fail, no write lands on the drive,
 //!     the tree is "before", and the learner's mount reads `/tmp/hdr` as it
-//!     was. Last, a transaction of a `create` and a `create` of the same
-//!     name (`-EEXIST`) commits nothing — no write, "before", and the
-//!     learner's mount does not find the name.
+//!     was; after the cut-off commit the log refuses until the next attach,
+//!     so this file remounts. Last, a transaction of a `create` and a
+//!     `create` of the same name (`-EEXIST`) commits nothing — no write,
+//!     "before", and the learner's mount does not find the name.
 //!
 //! The course also runs `e2fsck -fn` on the copy's partition 2 after the
 //! boot (measured, not graded).
@@ -793,6 +802,15 @@ fn judge_now(raw: &Raw, before: &BTreeMap<String, Ent>, name: &str, bytes: &[u8]
         return Err(format!("{path}: its bytes on the disk differ first at byte {i}"));
     }
     Ok(true)
+}
+
+/// What is wrong with the free maps against the tree on the disk now, if
+/// anything.
+fn free_maps(raw: &Raw) -> Result<Option<String>, String> {
+    let on = memo(true);
+    let bad = scan(raw).and_then(|s| agree(raw, &s));
+    memo(on);
+    Ok(Some(bad?.join("; ")).filter(|b| !b.is_empty()))
 }
 
 fn state_text(s: &Result<bool, String>) -> String {
@@ -1765,40 +1783,88 @@ fn abort_disk(r: &mut Row, raw: &Raw, wrap: &Arc<Wrap>, fs: Arc<Ext2>) -> Result
     let r0 = wrap.refused_writes();
     // One operation that fails part-way: a cold cache, then a write that
     // needs a new block, whose first read (a free block) the drive refuses.
-    let fs = remount(wrap, fs).map_err(|why| format!("the remount before the case: {why}"))?;
-    let was = learner_read(&fs, "hdr").map_err(|e| format!("/tmp/hdr through the learner's mount: {}", errno_text(e)))?;
-    let before = tree(raw)?;
+    let mut fs = remount(wrap, fs).map_err(|why| format!("the remount before the case: {why}"))?;
+    let mut was = learner_read(&fs, "hdr").map_err(|e| format!("/tmp/hdr through the learner's mount: {}", errno_text(e)))?;
+    let mut before = tree(raw)?;
     let used = scan(raw)?.used;
     let grow = mix(MAGIC + 2, 100);
-    let off = (was.len() as u64).div_ceil(BLOCK_SIZE as u64).max(1) * BLOCK_SIZE as u64;
+    let grow_at = |off: u64| quiet(|| fs.root().and_then(|d| d.lookup("tmp")).and_then(|d| d.lookup("hdr")).and_then(|f| f.write_at(off, &grow)));
+    let mut off = (was.len() as u64).div_ceil(BLOCK_SIZE as u64).max(1) * BLOCK_SIZE as u64;
     wrap.take();
     *wrap.refused_read.lock() = None;
     *wrap.refuse_free.lock() = Some(used);
-    let res = quiet(|| fs.root().and_then(|d| d.lookup("tmp")).and_then(|d| d.lookup("hdr")).and_then(|f| f.write_at(off, &grow)));
+    let res = grow_at(off);
     *wrap.refuse_free.lock() = None;
     let refused = wrap.refused_read.lock().take();
-    let ws = wrap.take();
-    match (refused, res) {
-        (None, res) => r.fail(format_args!("{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr read no free block (it answered {}): the operation could not be made to fail part-way", grow.len(), res.map(|n| format!("{n}")).unwrap_or_else(errno_text))),
-        (Some(b), Ok(n)) => r.fail(format_args!("{ABORT_ID}: the read of free block {b} was refused, and write_at({off}, {} bytes) on /tmp/hdr returned {n}, expected an error", grow.len())),
-        (Some(_), Err(_)) => {}
+    let mut ws = wrap.take();
+    // Did the write fail part-way? `cut` when the second write ran.
+    let mut cut = false;
+    let failed = match (refused, res) {
+        (Some(b), Ok(n)) => {
+            r.fail(format_args!("{ABORT_ID}: the read of free block {b} was refused, and write_at({off}, {} bytes) on /tmp/hdr returned {n}, expected an error", grow.len()));
+            true
+        }
+        (Some(_), Err(_)) => true,
+        // An allocator that never reads its new block (it zeroes it whole):
+        // the write landed, so cut the next one off at its commit.
+        (None, Ok(n)) if n == grow.len() => match free_maps(raw)? {
+            Some(bad) => {
+                r.fail(format_args!("{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr read no free block and wrote all its bytes, and the free maps disagree with the tree: {bad}", grow.len()));
+                false
+            }
+            None => {
+                note(format_args!("{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr read no free block and wrote all its bytes", grow.len()));
+                was = learner_read(&fs, "hdr").map_err(|e| format!("/tmp/hdr through the learner's mount after a write_at: {}", errno_text(e)))?;
+                before = tree(raw)?;
+                off = (was.len() as u64).div_ceil(BLOCK_SIZE as u64) * BLOCK_SIZE as u64;
+                wrap.take();
+                wrap.stopped.store(true, Ordering::Relaxed);
+                let res = grow_at(off);
+                wrap.stopped.store(false, Ordering::Relaxed);
+                ws = wrap.take();
+                cut = true;
+                if let Ok(n) = res {
+                    r.fail(format_args!("{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr, its commit refused at every write, returned {n}, expected an error", grow.len()));
+                }
+                true
+            }
+        },
+        (None, res) => {
+            r.fail(format_args!("{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr, with no read and no write refused, answered {}, expected {}", grow.len(), res.map(|n| format!("{n}")).unwrap_or_else(errno_text), grow.len()));
+            false
+        }
+    };
+    if failed {
+        let landed: Vec<&Wr> = ws.iter().filter(|w| w.fate == Fate::Landed).collect();
+        if !landed.is_empty() {
+            r.fail(format_args!("{ABORT_ID}: a write_at that failed part-way wrote {} blocks to the drive, first {}", landed.len(), landed[0].block));
+        }
+        let st = judge(raw, &before, "hdr", &was);
+        if st != Ok(false) {
+            r.fail(format_args!("{ABORT_ID}: after the write_at that failed part-way, the tree is {}, expected before", state_text(&st)));
+        }
+        match learner_read(&fs, "hdr") {
+            Ok(got) => r.expect_bytes("/tmp/hdr through the learner's mount after the failed write_at", &got, &was),
+            Err(e) => r.fail(format_args!("{ABORT_ID}: /tmp/hdr through the learner's mount after the failed write_at: {}", errno_text(e))),
+        }
     }
-    if !ws.is_empty() {
-        r.fail(format_args!("{ABORT_ID}: a write_at that failed part-way wrote {} blocks to the drive, first {}", ws.len(), ws[0].block));
+    if cut {
+        note(format_args!(
+            "{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr, its commit refused at every write: {} {} tried, {} landed",
+            grow.len(),
+            ws.len(),
+            if ws.len() == 1 { "write" } else { "writes" },
+            ws.iter().filter(|w| w.fate == Fate::Landed).count()
+        ));
+        // The log refuses every commit until the next attach.
+        fs = remount(wrap, fs).map_err(|why| format!("the remount after the refused commit: {why}"))?;
+    } else {
+        note(format_args!(
+            "{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr: {}",
+            grow.len(),
+            refused.map(|b| format!("the read of free block {b} refused")).unwrap_or_else(|| String::from("no read of a free block refused"))
+        ));
     }
-    let st = judge(raw, &before, "hdr", &was);
-    if st != Ok(false) {
-        r.fail(format_args!("{ABORT_ID}: after the write_at that failed part-way, the tree is {}, expected before", state_text(&st)));
-    }
-    match learner_read(&fs, "hdr") {
-        Ok(got) => r.expect_bytes("/tmp/hdr through the learner's mount after the failed write_at", &got, &was),
-        Err(e) => r.fail(format_args!("{ABORT_ID}: /tmp/hdr through the learner's mount after the failed write_at: {}", errno_text(e))),
-    }
-    note(format_args!(
-        "{ABORT_ID}: write_at({off}, {} bytes) on /tmp/hdr: {}",
-        grow.len(),
-        refused.map(|b| format!("the read of free block {b} refused")).unwrap_or_else(|| String::from("no read of a free block refused"))
-    ));
     // A transaction of the vehicle's whose second create fails.
     let before = tree(raw)?;
     let bytes = mix(MAGIC + 1, 100);

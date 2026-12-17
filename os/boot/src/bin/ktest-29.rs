@@ -117,10 +117,32 @@
 //!     spaces typed, a `<` whose file cannot be opened ends the command
 //!     with 1 and a `<` with no path with 2, and `/dev/null` takes output.
 //!   5 `ush.pipe.two` (derived): a pipeline carries the nonce's stream from
-//!     `producer` to `consumer` whole, ends at its end, and leaves no pipe
-//!     end open in the consumer (consumer's own rows, compared), with the
-//!     two commands running at once (two processes the shell started alive
-//!     together, as in the course shell's run).
+//!     `producer` to `consumer` whole, ends at its end (consumer's first two
+//!     rows, compared), and leaves the consumer no copy of the pipe's read
+//!     end but its fd 0 (this file looks at consumer's fd table: below), with
+//!     the two commands running at once (two processes the shell started
+//!     alive together, as in the course shell's run).
+//!
+//! CONSUMER'S FDS, LOOKED AT (2026-12-16, sprint 21 #319, G4574). Consumer's
+//! own third row, `pipe.cloexec`, reads the fixed fds of `chain 3 4` (lab
+//! 15's protocol), which are the pipe's ends only when the shell started
+//! with fds 0, 1 and 2 alone: an init that keeps one more fd open moves
+//! them up by one, and that row then read the init's fd. So that row is
+//! neither wanted of the course shell's run nor compared. Instead, at every
+//! poll while the pipeline line runs, each process the typing shell started
+//! that runs `/bin/consumer`'s program and is asleep (so past its `execve`,
+//! in a `read` of the pipe) has its fd table read: when fd 0 is a pipe end
+//! (`pipe::end` names a pipe behind its `FileObj`), an fd other than 0
+//! whose open file has the same `FileObj` is a copy of that end. The look
+//! compares the pipe end, not the open file (fix round 1, the TL's review
+//! of #319): `FileObj` is the contract's Copy index of one end of one pipe
+//! (`1 + 2·slot + write` in the reference), so a copy is caught whether
+//! the kernel's `dup2` shares the open file (lab 15's `dup2.shared.flags`)
+//! or builds a second one on the same end. A write end kept by the
+//! consumer needs no look: its input never ends, and the line never comes
+//! back. In the course shell's run (its pipe is `O_CLOEXEC`) a copy is the
+//! kernel's `execve` keeping a close-on-exec fd; in the learner's, the
+//! learner's shell's.
 //!   6 `ush.cd.exit` (derived): `cd` moves the shell itself (the next
 //!     command starts in the drawn directory), and `exit` ends the shell with
 //!     the last status (after `x*`: what its own `echo $?` showed for it).
@@ -483,6 +505,9 @@ struct Line {
     /// The line runs `mark`, whose `# ppid=` note must be the typing shell's
     /// pid: the shell's own child ran it (sprint 9 #127, G2210).
     parent: bool,
+    /// The pipeline line: consumer's fds are looked at while it runs, and
+    /// consumer's own `pipe.cloexec` row is not compared (G4574).
+    fds: bool,
 }
 
 /// A typed line as messages name it: in backquotes, or "an empty line".
@@ -495,7 +520,7 @@ fn quoted(text: &str) -> String {
 }
 
 fn line(text: &str, want: Want) -> Line {
-    Line { text: String::from(text), want, pids: false, parent: false }
+    Line { text: String::from(text), want, pids: false, parent: false, fds: false }
 }
 
 fn strs(v: &[&str]) -> Vec<String> {
@@ -578,10 +603,10 @@ fn script(w: &Words) -> Vec<Vec<Line>> {
             mark(4, "/"),
         ],
         vec![
-            line(
-                &format!("producer {n} 1 chain | consumer {n} 1 chain 3 4"),
-                Want::Has(strs(&["ok 1 - pipe.chain.checksum", "ok 2 - pipe.eof.last_writer", "ok 3 - pipe.cloexec"])),
-            ),
+            Line {
+                fds: true,
+                ..line(&format!("producer {n} 1 chain | consumer {n} 1 chain 3 4"), Want::Has(strs(&["ok 1 - pipe.chain.checksum", "ok 2 - pipe.eof.last_writer"])))
+            },
             mark(5, "/"),
         ],
         vec![line(&format!("cd {}", w.dir), none()), mark(6, w.dir)],
@@ -600,6 +625,18 @@ fn norm(out: &[u8], pids: bool) -> Vec<&[u8]> {
         return Vec::new();
     }
     out.split(|&b| b == b'\n').filter(|l| !(pids && !l.is_empty() && l.iter().all(u8::is_ascii_digit)) && !l.starts_with(b"# ")).collect()
+}
+
+/// OUT's lines as a row compares the two shells': `norm`'s, less, on the
+/// pipeline line, consumer's own `pipe.cloexec` row, whose fixed fd numbers
+/// hold whatever the shell started with beyond fds 0 to 2 (G4574; the look
+/// at consumer's fds stands in for it: `shares_fd0`).
+fn compared<'a>(l: &Line, out: &'a [u8]) -> Vec<&'a [u8]> {
+    let mut v = norm(out, l.pids);
+    if l.fds {
+        v.retain(|x| !x.ends_with(b" - pipe.cloexec"));
+    }
+    v
 }
 
 fn shown(bytes: &[u8]) -> String {
@@ -676,6 +713,51 @@ struct Seg {
     /// The most processes the typing shell had started that were alive at
     /// once while the line ran (sampled at every poll).
     together: usize,
+    /// On the pipeline line: what the looks at consumer's fds found.
+    fds: Option<FdLook>,
+}
+
+/// The looks at consumer's fd table while the pipeline line runs (G4574).
+struct FdLook {
+    /// The shell typed at: consumer is a process it started.
+    sh: Pid,
+    /// The polls at which consumer was asleep, past its `execve`.
+    looked: usize,
+    /// Of those polls, the ones at which consumer's fd 0 was a pipe end.
+    piped: usize,
+    /// The first consumer seen holding an fd other than 0 on fd 0's pipe
+    /// end: its pid and that fd.
+    held: Option<(Pid, u64)>,
+}
+
+/// What the look found, if consumer held a copy of its fd 0's pipe end:
+/// `whose` names the shell that started it.
+fn held_why(l: &Line, f: &FdLook, whose: &str) -> Option<String> {
+    let (pid, fd) = f.held?;
+    Some(format!(
+        "{}: consumer (pid {}), which {whose} started, still held fd {fd} after its `execve`, on the same end of the same pipe as its fd 0",
+        quoted(&l.text),
+        pid.0
+    ))
+}
+
+/// `None` when task `tid`'s fd 0 is no pipe end; otherwise the first fd
+/// but 0 in its table on that same pipe end, if any: the same `FileObj`,
+/// whether or not the same open file (fix round 1 of #319).
+fn shares_fd0(tid: Tid) -> Option<Option<u64>> {
+    // The references the table gives are dropped after its lock (S4's rule).
+    let files: Vec<(u64, FileRef)> = quiet(|| {
+        task::with_table(|tt| match tt.get(tid) {
+            Some(t) => (0..32u64).filter_map(|fd| t.fds.get(fd).ok().map(|f| (fd, f))).collect(),
+            None => Vec::new(),
+        })
+    });
+    let same = match files.first() {
+        Some((0, f0)) if quiet(|| pipe::end(f0.object).is_some()) => Some(files[1..].iter().find(|(_, f)| f.object == f0.object).map(|&(fd, _)| fd)),
+        _ => None,
+    };
+    drop(files);
+    same
 }
 
 /// One shell's run of the script: each group's segments, as far as it got,
@@ -752,6 +834,10 @@ struct Session {
     /// While a line runs: the typing shell, and the most live processes it
     /// had started at one poll.
     count: Option<(Pid, usize)>,
+    /// `/bin/consumer`'s program, and while the pipeline line runs, the
+    /// looks at consumer's fds (G4574).
+    consumer: Option<Image>,
+    fds: Option<FdLook>,
 }
 
 impl Session {
@@ -830,7 +916,7 @@ impl Session {
         let done = self.wait(STEP_MS, &bound, |s| s.out.take_prompt()).and_then(|()| self.settle(after, &bound));
         let together = self.count.take().map_or(0, |(_, n)| n);
         let alive = done.map_err(Lost::Stuck)?;
-        let seg = Seg { out: self.out.all[o..].to_vec(), err: self.err.all[e..].to_vec(), together };
+        let seg = Seg { out: self.out.all[o..].to_vec(), err: self.err.all[e..].to_vec(), together, fds: None };
         if !alive {
             let said = self.err_since(e).map_or(String::from("nothing on fd 2"), |l| format!("it wrote on fd 2: {l}"));
             return Err(Lost::Ended(format!("the shell (pid {}) ended while running {q}; {said}", after.pid.0)));
@@ -886,6 +972,21 @@ impl Session {
     fn look(&mut self) {
         if let Some((sh, n)) = self.count {
             self.count = Some((sh, n.max(live_below(sh).len())));
+        }
+        if let (Some(f), Some(img)) = (self.fds.as_mut(), self.consumer.as_ref()) {
+            for (pid, _) in live_below(f.sh) {
+                let Some(tid) = quiet(|| task_of(pid)) else { continue };
+                if !asleep(tid) || image_at(pid, img) != Some(true) {
+                    continue;
+                }
+                f.looked += 1;
+                if let Some(copy) = shares_fd0(tid) {
+                    f.piped += 1;
+                    if f.held.is_none() {
+                        f.held = copy.map(|fd| (pid, fd));
+                    }
+                }
+            }
         }
         let Some((course, ush, img)) = &self.watch else { return };
         if self.ran_sh.is_some() {
@@ -1044,7 +1145,22 @@ fn run_script(s: &mut Session, sh: Sh, script: &[Vec<Line>], pass: &mut Pass, ow
     for (g, group) in script.iter().enumerate() {
         pass.segs.push(Vec::new());
         for l in group {
-            let got = s.line(sh, sh, &l.text).and_then(|seg| match own {
+            s.fds = l.fds.then_some(FdLook { sh: sh.pid, looked: 0, piped: 0, held: None });
+            let got = s.line(sh, sh, &l.text).map(|mut seg| {
+                seg.fds = s.fds.take();
+                if let Some(f) = &seg.fds {
+                    let whose = if own.is_some() { "your shell" } else { "the course shell" };
+                    match f.held {
+                        None if f.looked == 0 => note(format_args!("{}: {whose}'s consumer was never seen asleep after its execve, so its fds were not read", GROUP_IDS[4])),
+                        None if f.piped == 0 => note(format_args!("{}: {whose}'s consumer, looked at {} times asleep after its execve, never had a pipe end on fd 0, so no copy of one was looked for", GROUP_IDS[4], f.looked)),
+                        None => note(format_args!("{}: {whose}'s consumer, looked at {} times asleep after its execve ({} with a pipe end on fd 0), held that end on no other fd", GROUP_IDS[4], f.looked, f.piped)),
+                        Some((pid, fd)) => note(format_args!("{}: {whose}'s consumer (pid {}) held fd 0's pipe end on fd {fd} too", GROUP_IDS[4], pid.0)),
+                    }
+                }
+                seg
+            });
+            s.fds = None;
+            let got = got.and_then(|seg| match own {
                 Some(img) => s.own(sh, img, &format!("at the prompt after {}", quoted(&l.text))).map(|()| seg),
                 None => Ok(seg),
             });
@@ -1078,7 +1194,7 @@ fn session(w: &Words, script: &[Vec<Line>], seen: &mut Seen) {
         Ok(p) => p,
         Err(why) => return fail(seen, why),
     };
-    let mut s = Session { out, err, init, watch: None, ran_sh: None, count: None };
+    let mut s = Session { out, err, init, watch: None, ran_sh: None, count: None, consumer: None, fds: None };
 
     // The course shell init starts, at its first prompt.
     if let Err(why) = s.wait(STEP_MS, "the course shell's first prompt", |s| s.out.take_prompt()) {
@@ -1114,6 +1230,10 @@ fn session(w: &Words, script: &[Vec<Line>], seen: &mut Seen) {
     if let Some(why) = not_sh {
         seen.init_sh = Some(format!("{INIT_SH}: {why}"));
         return fail(seen, why);
+    }
+    match image("/bin/consumer") {
+        Ok(i) => s.consumer = Some(i),
+        Err(why) => return fail(seen, format!("the course could not read a program: {why}")),
     }
     seen.course_pid = Some(course.pid);
     match s.settle(course, "the course shell's first read") {
@@ -1288,6 +1408,11 @@ fn oracle_group(script: &[Vec<Line>], seen: &Seen, g: usize) -> Result<(), Strin
         if l.parent {
             parent_of(l, &seg.out, seen.course_pid, "the course shell")?;
         }
+        if let Some(why) = seg.fds.as_ref().and_then(|f| held_why(l, f, "the course shell")) {
+            // The course shell makes the pipe with `O_CLOEXEC`: the copy is
+            // the kernel's `execve` keeping a close-on-exec fd.
+            return Err(format!("{why}: the course shell makes its pipe with `O_CLOEXEC`, so your kernel's `execve` kept a close-on-exec fd"));
+        }
     }
     if segs.len() < script[g].len() {
         let why = seen.oracle.stop.as_ref().map_or(String::new(), |(_, w)| w.clone());
@@ -1322,7 +1447,7 @@ fn rows(script: &[Vec<Line>], seen: &Seen) {
         let segs = seen.ush.segs.get(g).map_or(&[][..], Vec::as_slice);
         let oracle = seen.oracle.segs.get(g).map_or(&[][..], Vec::as_slice);
         for (i, ((l, mine), theirs)) in script[g].iter().zip(segs).zip(oracle).enumerate() {
-            if norm(&mine.out, l.pids) != norm(&theirs.out, l.pids) {
+            if compared(l, &mine.out) != compared(l, &theirs.out) {
                 // The first panic on ERR up to this line: a child that died
                 // a line earlier is often why this one differs.
                 let also = script[g].iter().zip(&segs[..=i]).find_map(|(at, seg)| Some((at, panicked(&seg.err)?)));
@@ -1338,11 +1463,29 @@ fn rows(script: &[Vec<Line>], seen: &Seen) {
                     r.fail(why);
                 }
             }
+            if let Some(why) = mine.fds.as_ref().and_then(|f| held_why(l, f, "your shell")) {
+                r.fail(format!("{why}: a command keeps only the end it uses, on fd 0 or fd 1, and every other copy closes at its `execve`"));
+            }
             if l.text.contains(" | ") && theirs.together >= 2 && mine.together < 2 {
                 r.fail(format!(
                     "`{}`: at most {} of the processes your shell started was running at any one time, where the course shell's run of the same line had {} at once: the second command must start before the first ends, the two joined by one pipe",
                     l.text, mine.together, theirs.together
                 ));
+            }
+            // Fail closed at 0 looks when the course shell's run of the same
+            // line, on the same kernel, got one or more (B125, fix round 1 of
+            // #319); when both got 0 the row is not judged on fd copies
+            // (catalog G4597), and run_script's note says so. After the
+            // `together` check: a row fails with its first line, and a
+            // pipeline run one command after the other is that line's cause.
+            if let (Some(m), Some(t)) = (mine.fds.as_ref(), theirs.fds.as_ref()) {
+                if m.looked == 0 && t.looked > 0 {
+                    r.fail(format!(
+                        "{}: the course shell's consumer was seen asleep after its `execve` {} times, yours never, so its fds were not read",
+                        quoted(&l.text),
+                        t.looked
+                    ));
+                }
             }
         }
         if segs.len() < script[g].len() {
