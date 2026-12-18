@@ -193,6 +193,12 @@ fn fail_mismatch(t: &mut ktap::TestCtx, bad: Option<Mismatch>) {
 static INIT_SAID: AtomicU64 = AtomicU64::new(u64::MAX);
 static INIT_FOUND: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// The first block taken after `heap::init` (64 bytes, 16-aligned, freed at
+/// once), and the frames the heap took for it: it fits in the pages `init`
+/// mapped, so it comes from them, with no frame taken (G4343).
+static FIRST_AT: AtomicU64 = AtomicU64::new(0);
+static FIRST_TOOK: AtomicU64 = AtomicU64::new(0);
+
 fn pm() -> u32 {
     let v: u32;
     // SAFETY: a 32-bit read of the ACPI PM timer port; no memory is touched.
@@ -489,7 +495,95 @@ ktest!("heap.box_vec", fn box_vec(t: &mut TestCtx) {
         }
     }
     merge_probe(t);
+    front_gap_probe(t);
 });
+
+/// The rounds of `front_gap_probe`, and the frames its rounds may take that
+/// need not come back as 4 KiB blocks (blocks a heap keeps by size: a
+/// per-size list or a cache in front of its list).
+const ROUNDS: usize = 1024;
+const SLACK: u64 = 256;
+const FILL_MAX: usize = POOL_BYTES as usize / 4096;
+static KEPT: ProbeSlots<ROUNDS> = ProbeSlots(core::cell::UnsafeCell::new([core::ptr::null_mut(); ROUNDS]));
+static FILL: ProbeSlots<FILL_MAX> = ProbeSlots(core::cell::UnsafeCell::new([core::ptr::null_mut(); FILL_MAX]));
+
+/// What is skipped in front of an aligned block stays free (G4347). Each
+/// round takes a 16-byte block and keeps it, then takes a 16-byte block
+/// aligned to 4096 and frees it; then every kept block is freed. A heap that
+/// loses the room in front of an aligned block loses most of a page a round
+/// and takes frames for it. Whatever the rounds took beyond `SLACK` frames is
+/// free memory now, so 4 KiB blocks are taken until they cover it; a heap
+/// that takes a frame first lost it.
+fn front_gap_probe(t: &mut ktap::TestCtx) {
+    let small = Layout::from_size_align(16, 16).expect("16 bytes, 16-aligned");
+    let aligned = Layout::from_size_align(16, 4096).expect("16 bytes, 4096-aligned");
+    let page = Layout::from_size_align(4096, 16).expect("4 KiB, 16-aligned");
+    // SAFETY: see `ProbeSlots`; this is the only reference to KEPT.
+    let kept: &mut [*mut u8; ROUNDS] = unsafe { &mut *KEPT.0.get() };
+    let start = used();
+    let (mut n, mut null) = (0, false);
+    while n < ROUNDS {
+        // SAFETY: valid, non-zero-sized layouts; each block is freed once below.
+        let a = core::hint::black_box(unsafe { alloc::alloc::alloc(small) });
+        if a.is_null() {
+            null = true;
+            break;
+        }
+        kept[n] = a;
+        n += 1;
+        // SAFETY: as above.
+        let b = core::hint::black_box(unsafe { alloc::alloc::alloc(aligned) });
+        if b.is_null() {
+            null = true;
+            break;
+        }
+        // SAFETY: taken just above with `aligned`, freed once.
+        unsafe { alloc::alloc::dealloc(b, aligned) };
+    }
+    for &a in kept[..n].iter() {
+        // SAFETY: taken above with `small`, freed once.
+        unsafe { alloc::alloc::dealloc(a, small) };
+    }
+    let grew = used().saturating_sub(start);
+    t.note(format_args!(
+        "heap.box_vec: {n} rounds of a kept 16-byte block and a freed 16-byte block aligned to 4096, then every block freed; the heap took {grew} frames over them"
+    ));
+    if null {
+        t.note(format_args!("heap.box_vec: a 16-byte request came back null in round {n}, so this probe is skipped"));
+        return;
+    }
+    if grew <= SLACK {
+        return;
+    }
+    let need = (grew - SLACK) as usize;
+    // SAFETY: see `ProbeSlots`; this is the only reference to FILL.
+    let fill: &mut [*mut u8; FILL_MAX] = unsafe { &mut *FILL.0.get() };
+    let before = used();
+    let (mut got, mut nf) = (0usize, 0usize);
+    while got < need && nf < FILL_MAX {
+        // SAFETY: a valid, non-zero-sized layout; freed once below.
+        let p = core::hint::black_box(unsafe { alloc::alloc::alloc(page) });
+        if p.is_null() {
+            break;
+        }
+        fill[nf] = p;
+        nf += 1;
+        if used() > before {
+            break;
+        }
+        got += 1;
+    }
+    for &p in fill[..nf].iter() {
+        // SAFETY: taken above with `page`, freed once.
+        unsafe { alloc::alloc::dealloc(p, page) };
+    }
+    t.note(format_args!("heap.box_vec: with every block freed, {got} 4 KiB blocks came back before the heap took another frame"));
+    if got < need {
+        t.fail(format_args!(
+            "heap.box_vec: {n} rounds each kept a 16-byte block and freed a 16-byte block aligned to 4096, and the heap took {grew} frames over them; with every block freed, only {got} 4 KiB blocks came back before it took another frame: the room skipped in front of an aligned block must stay free"
+        ));
+    }
+}
 
 /// Freed neighbours come back as one block (G1961, round 2: sprint 5 #60).
 /// The cycles free and retake blocks of the same sizes, which a list that
@@ -690,6 +784,17 @@ ktest!("heap.grows", fn grows(t: &mut TestCtx) {
             "heap::init was asked for {HEAP_PAGES} pages and took {init_took} frames: init maps the pages it is given, and the heap takes more only when a request does not fit"
         ));
     }
+    // The pages init mapped are the heap's to hand out (G4343).
+    let (first, first_took) = (FIRST_AT.load(Ordering::SeqCst), FIRST_TOOK.load(Ordering::SeqCst));
+    let (lo, hi) = (HEAP_START, HEAP_START + HEAP_PAGES as u64 * 4096);
+    t.note(format_args!(
+        "heap.grows: the first block after heap::init, 64 bytes, came back at {first:#x}; the heap took {first_took} frames for it"
+    ));
+    if first < lo || first + 64 > hi || first_took > 0 {
+        t.fail(format_args!(
+            "heap::init mapped {HEAP_PAGES} pages at {lo:#x}..{hi:#x}; the first 64-byte block after it came back at {first:#x}, and the heap took {first_took} frames for it: a block that fits in the pages init mapped comes from them, with no frame taken"
+        ));
+    }
     // The heap holds at most `held` pages, so a block this size needs at
     // least this many frames more.
     let need = (size as u64).div_ceil(4096).saturating_sub(held);
@@ -727,7 +832,65 @@ ktest!("heap.grows", fn grows(t: &mut TestCtx) {
         ));
     }
     t.expect_eq("bytes of the grown block that read back wrong", wrong as u64, 0);
+    drop(v);
+    // Out of frames, the heap answered null (`out_of_frames`, in the prelude).
+    match OOM_GOT.load(Ordering::SeqCst) {
+        0 => t.note(format_args!("heap.grows: with no free frame, the {OOM_BYTES}-byte request came back null")),
+        p => t.fail(format_args!(
+            "heap.grows: with no free frame left, a {OOM_BYTES}-byte request came back at {p:#x}: out of frames, alloc returns null"
+        )),
+    }
 });
+
+/// More than the whole frame pool: twice `POOL_BYTES`, under the heap's
+/// 256 MiB ceiling, so it cannot fit in what the heap holds and the heap
+/// must ask `frame::alloc` for more.
+const OOM_BYTES: usize = 2 * POOL_BYTES as usize;
+
+/// What the out-of-frames request returned: 0 for null (G4344).
+static OOM_GOT: AtomicU64 = AtomicU64::new(0);
+
+/// Out of frames, the heap answers null and the run goes on (G4344). This
+/// vehicle takes every free frame itself (IF cleared, as `drain` does), asks
+/// for `OOM_BYTES`, and gives the frames back, so the heap is left as it was.
+/// It runs in the prelude, after the first block, before any row: a kernel
+/// that stops inside the request stops at the same point whichever row runs
+/// first, and its note is the last line before the stop.
+fn out_of_frames() {
+    let hh = bootinfo::hhdm_offset();
+    let flags: u64;
+    // SAFETY: reads RFLAGS, then clears IF; restored below.
+    unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags, options(nomem)) };
+    let mut head = u64::MAX;
+    let mut held = 0u64;
+    while let Some(f) = frame::alloc() {
+        let pa = f.0 .0;
+        // SAFETY: `f` was free and is now this function's; the HHDM maps it.
+        unsafe { ((pa + hh) as *mut u64).write(head) };
+        head = pa;
+        held += 1;
+    }
+    ktap::note(format_args!(
+        "heap.grows: every free frame taken ({held}), then {OOM_BYTES} bytes asked for; the heap must return null"
+    ));
+    let mut w: Vec<u8> = Vec::new();
+    let got = w.try_reserve_exact(OOM_BYTES);
+    while head != u64::MAX {
+        // SAFETY: as above; read before the frame goes back.
+        let next = unsafe { ((head + hh) as *const u64).read() };
+        frame::free(frame::Frame(PhysAddr(head)));
+        head = next;
+    }
+    if flags & (1 << 9) != 0 {
+        // SAFETY: IF was set on entry.
+        unsafe { asm!("sti", options(nomem, nostack)) };
+    }
+    if got.is_ok() {
+        OOM_GOT.store(w.as_ptr() as u64, Ordering::SeqCst);
+        // Never freed: no frame backs it, and a free may write into it.
+        core::mem::forget(w);
+    }
+}
 
 // ── console.files.on_heap ────────────────────────────────────────────────
 
@@ -851,6 +1014,21 @@ static ELAPSED_US: AtomicU64 = AtomicU64::new(0);
 /// The row's KTAP number, for the line the `#DB` handler prints.
 static ROW_N: AtomicU64 = AtomicU64::new(0);
 
+/// The lock's window (G4346): `heap::HEAP.lock()` and its guard's drop run
+/// single-stepped from thread context with IF set before them. At each step
+/// whose interrupted RFLAGS has IF set, the `#DB` handler asks for the lock,
+/// as an interrupt landing there would; a refusal means the lock was held
+/// with interrupts on. Steps, steps with IF set, refusals, the first refused
+/// rip.
+static WINDOW: AtomicBool = AtomicBool::new(false);
+static WIN_STEPS: AtomicU64 = AtomicU64::new(0);
+static WIN_OPEN: AtomicU64 = AtomicU64::new(0);
+static WIN_HELD: AtomicU64 = AtomicU64::new(0);
+static WIN_RIP: AtomicU64 = AtomicU64::new(0);
+/// Far more instructions than any `lock` and drop take; past it the steps
+/// stop.
+const WIN_MAX: u64 = 100_000;
+
 const DEADLOCK_ID: &str = "heap.irq.deadlock.named";
 
 fn probe_layout() -> Layout {
@@ -876,6 +1054,25 @@ fn on_probe(_tf: &mut TrapFrame) {
 
 /// `#DB`: one single-stepped instruction of the handler's allocation.
 fn on_db(tf: &mut TrapFrame) {
+    if WINDOW.load(Ordering::SeqCst) {
+        if WIN_STEPS.fetch_add(1, Ordering::SeqCst) + 1 >= WIN_MAX {
+            WINDOW.store(false, Ordering::SeqCst);
+            tf.rflags &= !0x100;
+            return;
+        }
+        if tf.rflags & (1 << 9) != 0 {
+            WIN_OPEN.fetch_add(1, Ordering::SeqCst);
+            match heap::HEAP.lock() {
+                Some(g) => drop(g),
+                None => {
+                    if WIN_HELD.fetch_add(1, Ordering::SeqCst) == 0 {
+                        WIN_RIP.store(tf.rip, Ordering::SeqCst);
+                    }
+                }
+            }
+        }
+        return;
+    }
     if !STEPPING.load(Ordering::SeqCst) {
         tf.rflags &= !0x100;
         return;
@@ -960,6 +1157,74 @@ fn irq_deadlock(n: usize) {
         t.fail(format_args!("{DEADLOCK_ID}: an allocation from an interrupt handler, the heap's lock free, returned null"));
     }
     free_probe(p);
+
+    // The lock taken and dropped with interrupts OFF: they stay off (G4345).
+    // A guard that always sets IF on its way out looks right in the run with
+    // them on, below.
+    let on_at_entry = irq_enabled();
+    // SAFETY: clears IF; put back below as it was.
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    match heap::HEAP.lock() {
+        None => t.fail(format_args!("{DEADLOCK_ID}: heap::HEAP.lock() refused the course's test in thread context, interrupts off, with nothing holding the lock")),
+        Some(g) => {
+            drop(g);
+            let after_off = irq_enabled();
+            t.note(format_args!(
+                "{DEADLOCK_ID}: RFLAGS.IF before heap::HEAP.lock() 0, after the guard dropped {}",
+                after_off as u8
+            ));
+            if after_off {
+                t.fail(format_args!(
+                    "{DEADLOCK_ID}: interrupts were off before heap::HEAP.lock() and on after the guard dropped: dropping the guard must restore IF to what `lock` found, not set it"
+                ));
+            }
+        }
+    }
+    if on_at_entry {
+        // SAFETY: IF was set on entry.
+        unsafe { asm!("sti", options(nomem, nostack)) };
+    } else {
+        // SAFETY: IF was clear on entry; a guard that set it is undone here.
+        unsafe { asm!("cli", options(nomem, nostack)) };
+    }
+
+    // The lock taken and dropped with interrupts on, an instruction at a time
+    // (G4346): at no instruction that runs with IF set may the lock be held.
+    let on_at_entry = irq_enabled();
+    // SAFETY: every 8259 line is masked (prelude); IF is put back below.
+    unsafe { asm!("sti", options(nomem, nostack)) };
+    WINDOW.store(true, Ordering::SeqCst);
+    // SAFETY: sets RFLAGS.TF; `on_db` takes each step.
+    unsafe { asm!("pushfq", "or qword ptr [rsp], 0x100", "popfq") };
+    let g = core::hint::black_box(heap::HEAP.lock());
+    let got = g.is_some();
+    drop(g);
+    // SAFETY: clears RFLAGS.TF.
+    unsafe { asm!("pushfq", "and qword ptr [rsp], ~0x100", "popfq") };
+    WINDOW.store(false, Ordering::SeqCst);
+    if !on_at_entry {
+        // SAFETY: back to the state on entry (IF clear).
+        unsafe { asm!("cli", options(nomem, nostack)) };
+    }
+    let (steps, open, held) = (
+        WIN_STEPS.load(Ordering::SeqCst),
+        WIN_OPEN.load(Ordering::SeqCst),
+        WIN_HELD.load(Ordering::SeqCst),
+    );
+    t.note(format_args!(
+        "{DEADLOCK_ID}: heap::HEAP.lock() and its guard's drop, interrupts on before: {steps} instructions, {open} of them with interrupts on, the heap's lock held at {held} of those"
+    ));
+    if got && held > 0 {
+        t.fail(format_args!(
+            "{DEADLOCK_ID}: the heap's lock was held with interrupts on, at rip={:#x} inside heap::HEAP.lock() or its guard's drop: an interrupt landing there whose handler allocates finds the lock held; `lock` clears IF before it takes the lock, and the guard releases the lock before it sets IF back",
+            WIN_RIP.load(Ordering::SeqCst)
+        ));
+    }
+    if steps >= WIN_MAX {
+        t.fail(format_args!(
+            "{DEADLOCK_ID}: heap::HEAP.lock() and its guard's drop had not returned after {WIN_MAX} instructions"
+        ));
+    }
 
     // The lock held by the code the interrupt stops — taken with interrupts
     // ON (the 8259s stay masked, so none arrives), because the boot left IF
@@ -1046,6 +1311,18 @@ fn prelude() {
         INIT_SAID.store(m.said, Ordering::SeqCst);
         INIT_FOUND.store(m.found, Ordering::SeqCst);
     }
+    // The first block after init, read by `heap.grows`.
+    let l = Layout::from_size_align(64, 16).expect("64 bytes, 16-aligned");
+    let before = used();
+    // SAFETY: a valid, non-zero-sized layout; freed once below, never written.
+    let p = core::hint::black_box(unsafe { alloc::alloc::alloc(l) });
+    FIRST_TOOK.store(used().saturating_sub(before), Ordering::SeqCst);
+    FIRST_AT.store(p as u64, Ordering::SeqCst);
+    if !p.is_null() {
+        // SAFETY: taken just above with `l`, freed once.
+        unsafe { alloc::alloc::dealloc(p, l) };
+    }
+    out_of_frames();
 }
 
 #[no_mangle]

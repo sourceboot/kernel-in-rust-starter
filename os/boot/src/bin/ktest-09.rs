@@ -1,11 +1,13 @@
 //! Lab 09's vehicle: ring 3 and the Linux syscall ABI. Two halves (CONTRACT
 //! §A.3): the course's program `hi` reports `ring3.cs.rpl` itself, through
-//! the learner's `write(1)`; the seven kernel rows run small ring-3 probes
-//! this vehicle carries (`PROBE`, below) and read back what each one stored.
+//! the learner's `write(1)`; the nine kernel rows run small ring-3 probes
+//! this vehicle carries (`PROBE`, below) and read back what each one stored,
+//! all but `file.refs.balanced`, which reads `FileRef`'s count with no program.
 //!
 //! Every program runs in a fresh address space built by this vehicle's own
 //! flat loader (the learner's loader is lab 12's): the file's bytes copied to
-//! `0x1000000` in frames mapped USER (read-write: W^X is lab 13's), a
+//! `0x1000000` in frames mapped USER (read-write: W^X is lab 13's; the
+//! bad-pointer probe's row maps three pages more, one of them read-only), a
 //! 16-page stack under `0x7fff_ffff_f000` with an unmapped guard page below
 //! it, and CONTRACT §A.5's initial stack (argc, argv, envp, auxv). The
 //! learner's `user::run` enters it and returns when `exit` — or this
@@ -31,6 +33,7 @@ mod shim;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel::addr::{PhysAddr, VirtAddr};
+use kernel::console::{FileObj, FileRef};
 use kernel::frame::{self, Frame};
 use kernel::idt::{self, TrapFrame};
 use kernel::ktap::{self, TestCtx};
@@ -96,8 +99,19 @@ core::arch::global_asm!(
     "mov [rip + 90f + 120], rax",
     "mov eax, ss",
     "mov [rip + 90f + 128], rax",
+    // close(2), then write(2, m2, n2) on the fd it closed
+    "mov edi, 2",
+    "mov eax, 3",
+    "syscall",
+    "mov [rip + 90f + {close2}], rax",
+    "lea rsi, [rip + 83f]",
+    "mov edi, 2",
+    "mov edx, {n2}",
+    "mov eax, 1",
+    "syscall",
+    "mov [rip + 90f + {w_closed}], rax",
     "jmp 70f",
-    // syscall(1000); syscall(-1); getpid()
+    // syscall(1000); syscall(-1); getpid(); a read on a closed fd
     ".globl ktest09_p_enosys",
     "ktest09_p_enosys:",
     "mov eax, 1000",
@@ -109,8 +123,16 @@ core::arch::global_asm!(
     "mov eax, 39",
     "syscall",
     "mov [rip + 90f + 40], rax",
+    // read(9, buf, 16) — fd 9 is not open. No read on fd 0: a console read
+    // waits for a line from lab 23, and no page says a read of 0 bytes does not.
+    "mov edi, 9",
+    "lea rsi, [rip + 90f + {rbuf}]",
+    "mov edx, 16",
+    "xor eax, eax",
+    "syscall",
+    "mov [rip + 90f + {read_badfd}], rax",
     "jmp 70f",
-    // ioctl(1, TIOCGWINSZ, &ws)
+    // ioctl(1, TIOCGWINSZ, &ws); ioctl(1, <unknown>, buf)
     ".globl ktest09_p_winsz",
     "ktest09_p_winsz:",
     "mov edi, 1",
@@ -119,13 +141,38 @@ core::arch::global_asm!(
     "mov eax, 16",
     "syscall",
     "mov [rip + 90f + 48], rax",
+    // ioctl(1, 0x1234, buf): a request no terminal knows
+    "mov edi, 1",
+    "mov esi, 0x1234",
+    "lea rdx, [rip + 90f + {rbuf}]",
+    "mov eax, 16",
+    "syscall",
+    "mov [rip + 90f + {badioctl}], rax",
     "jmp 70f",
-    // MXCSR and the x87 control word as the program finds them; 1.5 + 1.5
-    // in a scalar; {1,2,3,4} + itself packed through an aligned load/store.
+    // Every general register as the program finds it, before it touches
+    // one; MXCSR, the x87 control word and the x87 environment (status word,
+    // tag word) as it finds them; 1.5 + 1.5 in a scalar; {1,2,3,4} + itself
+    // packed through an aligned load/store.
     ".globl ktest09_p_sse",
     "ktest09_p_sse:",
+    "mov [rip + 90f + {gprs} + 0], rax",
+    "mov [rip + 90f + {gprs} + 8], rbx",
+    "mov [rip + 90f + {gprs} + 16], rcx",
+    "mov [rip + 90f + {gprs} + 24], rdx",
+    "mov [rip + 90f + {gprs} + 32], rsi",
+    "mov [rip + 90f + {gprs} + 40], rdi",
+    "mov [rip + 90f + {gprs} + 48], rbp",
+    "mov [rip + 90f + {gprs} + 56], r8",
+    "mov [rip + 90f + {gprs} + 64], r9",
+    "mov [rip + 90f + {gprs} + 72], r10",
+    "mov [rip + 90f + {gprs} + 80], r11",
+    "mov [rip + 90f + {gprs} + 88], r12",
+    "mov [rip + 90f + {gprs} + 96], r13",
+    "mov [rip + 90f + {gprs} + 104], r14",
+    "mov [rip + 90f + {gprs} + 112], r15",
     "stmxcsr [rip + 90f + 64]",
     "fnstcw [rip + 90f + 72]",
+    "fnstenv [rip + 90f + {fenv}]",
     "mov eax, 0x3fc00000",
     "movd xmm0, eax",
     "addss xmm0, xmm0",
@@ -189,7 +236,9 @@ core::arch::global_asm!(
     // pointers the program may not pass (the vehicle fills the parameter
     // words): write(1, <HHDM>, 16), write(1, <HHDM>, 0), ioctl(1,
     // TIOCGWINSZ, <a kernel variable>), write(1, <runs off the stack's top>,
-    // 4096), write(1, NULL, 16), write(1, <unmapped user half>, 16)
+    // 4096), write(1, NULL, 16), write(1, <unmapped user half>, 16),
+    // write(1, <an unmapped page in its middle>, 0x1200), ioctl(1,
+    // TIOCGWINSZ, <a read-only page>)
     ".globl ktest09_p_badptr",
     "ktest09_p_badptr:",
     "mov edi, 1",
@@ -228,7 +277,33 @@ core::arch::global_asm!(
     "mov eax, 1",
     "syscall",
     "mov [rip + 90f + {b_unmapped}], rax",
+    // write(1, <mapped, unmapped, mapped>, 0x1200): from 256 bytes below
+    // a page with nothing behind it to 256 bytes into the page after
+    "mov edi, 1",
+    "mov rsi, [rip + 90f + {p_hole}]",
+    "mov edx, 0x1200",
+    "mov eax, 1",
+    "syscall",
+    "mov [rip + 90f + {b_hole}], rax",
+    // ioctl(1, TIOCGWINSZ, <a page mapped without WRITE>), then the word
+    // it names, read back by the program itself
+    "mov edi, 1",
+    "mov esi, 0x5413",
+    "mov rdx, [rip + 90f + {p_ro}]",
+    "mov eax, 16",
+    "syscall",
+    "mov [rip + 90f + {b_ro}], rax",
+    "mov rax, [rip + 90f + {p_ro}]",
+    "mov rax, [rax]",
+    "mov [rip + 90f + {b_ro_word}], rax",
     "jmp 70b",
+    // exit(0x1ff): the status is its low byte
+    ".globl ktest09_p_exit",
+    "ktest09_p_exit:",
+    "mov edi, 0x1ff",
+    "mov eax, 60",
+    "syscall",
+    "ud2",
     concat!("81: .ascii \"", msg1!(), "\\n\""),
     concat!("83: .ascii \"", msg2!(), "\\n\""),
     // 8-aligned, so one 8-byte breakpoint covers its first word
@@ -264,6 +339,18 @@ core::arch::global_asm!(
     b_straddle = const res::B_STRADDLE,
     b_null = const res::B_NULL,
     b_unmapped = const res::B_UNMAPPED,
+    p_hole = const res::P_HOLE,
+    p_ro = const res::P_RO,
+    b_hole = const res::B_HOLE,
+    b_ro = const res::B_RO,
+    b_ro_word = const res::B_RO_WORD,
+    close2 = const res::CLOSE2,
+    w_closed = const res::WRITE_CLOSED,
+    read_badfd = const res::READ_BADFD,
+    badioctl = const res::BADIOCTL,
+    rbuf = const res::RBUF,
+    gprs = const res::GPRS,
+    fenv = const res::FENV,
     len = const res::LEN,
 );
 
@@ -278,6 +365,7 @@ extern "C" {
     static ktest09_p_dirty: u8;
     static ktest09_p_flags: u8;
     static ktest09_p_badptr: u8;
+    static ktest09_p_exit: u8;
     static ktest09_flags_line: u8;
     static ktest09_p_gp: u8;
     static ktest09_p_gp_insn: u8;
@@ -316,7 +404,24 @@ mod res {
     pub const B_STRADDLE: usize = 216;
     pub const B_NULL: usize = 224;
     pub const B_UNMAPPED: usize = 232;
-    pub const LEN: usize = 240;
+    // sys.write.efault, the two pointers into pages the vehicle maps itself
+    pub const P_HOLE: usize = 240;
+    pub const P_RO: usize = 248;
+    pub const B_HOLE: usize = 256;
+    pub const B_RO: usize = 264;
+    pub const B_RO_WORD: usize = 272;
+    // the dispatch's other arms: close, read, an unknown ioctl (296 is unused)
+    pub const CLOSE2: usize = 280;
+    pub const WRITE_CLOSED: usize = 288;
+    pub const READ_BADFD: usize = 304;
+    pub const BADIOCTL: usize = 312;
+    /// 16 bytes the read and the unknown ioctl are pointed at
+    pub const RBUF: usize = 320;
+    // sse.usable: rax rbx rcx rdx rsi rdi rbp r8-r15 at the program's first
+    // instruction, then `fnstenv`'s 28 bytes (status word at +4, tag word at +8)
+    pub const GPRS: usize = 336;
+    pub const FENV: usize = 456;
+    pub const LEN: usize = 488;
 }
 
 fn sym(s: &u8) -> u64 {
@@ -358,6 +463,10 @@ struct Proc {
     /// The lowest byte the initial vector occupies (the stack-use
     /// measurement scans below it).
     vec_low: u64,
+    /// Pages a row mapped beside the image and the stack (`map_extra`),
+    /// unmapped and freed with them.
+    extra: [u64; 4],
+    n_extra: usize,
 }
 
 struct Elf {
@@ -402,6 +511,26 @@ fn map_pages(a: &mut AddressSpace, va: u64, n: u64) -> Result<(), &'static str> 
         let f = frame::alloc().ok_or("no frame")?;
         a.map(VirtAddr(va + i * 4096), f, flags::PRESENT | flags::WRITE | flags::USER).map_err(|_| "map failed")?;
     }
+    Ok(())
+}
+
+/// Map one fresh frame at `va` in a placed program, USER, writable or not,
+/// filled with `fill` repeated; `unload` takes it away with the rest.
+fn map_extra(p: &mut Proc, va: u64, write: bool, fill: &[u8; 16]) -> Result<(), &'static str> {
+    if p.n_extra == p.extra.len() {
+        return Err("no room for another page");
+    }
+    let f = frame::alloc().ok_or("no frame")?;
+    // SAFETY: a frame just allocated, written through the HHDM before it is mapped.
+    unsafe {
+        for i in (0..4096u64).step_by(16) {
+            core::ptr::copy_nonoverlapping(fill.as_ptr(), hhdm::<u8>(f.0 .0 + i), 16);
+        }
+    }
+    let w = if write { flags::WRITE } else { 0 };
+    p.aspace.map(VirtAddr(va), f, flags::PRESENT | flags::USER | w).map_err(|_| "map failed")?;
+    p.extra[p.n_extra] = va;
+    p.n_extra += 1;
     Ok(())
 }
 
@@ -498,6 +627,8 @@ fn load(img: &[u8], entry_override: Option<u64>, argv: &[&[u8]]) -> Result<Proc,
         rsp,
         image_pages: pages,
         vec_low: rsp,
+        extra: [0; 4],
+        n_extra: 0,
     })
 }
 
@@ -505,7 +636,9 @@ fn load(img: &[u8], entry_override: Option<u64>, argv: &[&[u8]]) -> Result<Proc,
 /// tables are not reclaimed: `AddressSpace` has no teardown before lab 12.)
 fn unload(mut p: Proc) {
     let low = STACK_TOP - STACK_PAGES * 4096;
-    for va in (0..p.image_pages).map(|i| BASE + i * 4096).chain((0..STACK_PAGES).map(|i| low + i * 4096)) {
+    let extra = p.extra;
+    let pages = (0..p.image_pages).map(|i| BASE + i * 4096).chain((0..STACK_PAGES).map(|i| low + i * 4096));
+    for va in pages.chain(extra.into_iter().take(p.n_extra)) {
         if let Some(f) = p.aspace.unmap(VirtAddr(va)) {
             frame::free(f);
         }
@@ -568,6 +701,13 @@ fn cr0_ts(set: bool) {
             core::arch::asm!("clts", options(nomem, nostack));
         }
     }
+}
+
+fn cr0_cr4() -> (u64, u64) {
+    let (cr0, cr4): (u64, u64);
+    // SAFETY: reading CR0 and CR4 has no side effect.
+    unsafe { core::arch::asm!("mov {}, cr0", "mov {}, cr4", out(reg) cr0, out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    (cr0, cr4)
 }
 
 fn rdmsr(msr: u32) -> u64 {
@@ -735,9 +875,9 @@ fn run(img: &[u8], entry: Option<u64>, argv: &[&[u8]]) -> Result<Ran, &'static s
 /// `run`, with `before` called on the placed program just before it is
 /// entered (to fill parameter words or arm a breakpoint). Any breakpoint is
 /// disarmed as soon as `run` returns.
-fn run_with(img: &[u8], entry: Option<u64>, argv: &[&[u8]], before: &dyn Fn(&Proc)) -> Result<Ran, &'static str> {
-    let p = load(img, entry, argv)?;
-    before(&p);
+fn run_with(img: &[u8], entry: Option<u64>, argv: &[&[u8]], before: &dyn Fn(&mut Proc)) -> Result<Ran, &'static str> {
+    let mut p = load(img, entry, argv)?;
+    before(&mut p);
     let traps = TRAPS.load(Ordering::SeqCst);
     let status = user::run(VirtAddr(p.entry), VirtAddr(p.rsp), &p.aspace);
     dr::disarm();
@@ -763,7 +903,7 @@ fn run_probe(t: &mut TestCtx, label: &u8) -> Option<Ran> {
     run_probe_with(t, label, &|_| {})
 }
 
-fn run_probe_with(t: &mut TestCtx, label: &u8, before: &dyn Fn(&Proc)) -> Option<Ran> {
+fn run_probe_with(t: &mut TestCtx, label: &u8, before: &dyn Fn(&mut Proc)) -> Option<Ran> {
     if probe().len() > 4096 {
         t.fail(format_args!("the course's probe is {} bytes; its results must sit in its one page", probe().len()));
         return None;
@@ -843,6 +983,8 @@ ktest!("sys.write.console", fn sys_write_console(t: &mut TestCtx) {
     t.expect_eq("write(1, line, n) returned", word(&r, res::WRITE1), n1);
     t.expect_eq("write(2, line, n) returned", word(&r, res::WRITE2), n2);
     t.expect_eq("write(9, ..) on a closed fd returned", word(&r, res::WRITE_BADFD), (-syscall::errno::EBADF) as u64);
+    t.expect_eq("close(2) returned", word(&r, res::CLOSE2), 0);
+    t.expect_eq("write(2, ..) after close(2) returned", word(&r, res::WRITE_CLOSED), (-syscall::errno::EBADF) as u64);
 });
 
 ktest!("sys.enosys", fn sys_enosys(t: &mut TestCtx) {
@@ -853,12 +995,16 @@ ktest!("sys.enosys", fn sys_enosys(t: &mut TestCtx) {
     let Some(r) = run_probe(t, unsafe { &ktest09_p_enosys }) else { return };
     let moved = syscall::enosys_count() - before;
     describe(t, &r);
-    t.note(format_args!("sys.enosys: the probe issued 1000, -1, getpid and exit; the count moved by {moved}"));
+    t.note(format_args!(
+        "sys.enosys: the probe issued 1000, -1, getpid, read(9, buf, 16) = {} and exit; the count moved by {moved}",
+        word(&r, res::READ_BADFD) as i64
+    ));
     t.expect_eq("the probe's exit status", r.status as u64, 0);
     t.expect_eq("syscall 1000 returned", word(&r, res::NOSYS_1000), (-syscall::errno::ENOSYS) as u64);
     t.expect_eq("syscall -1 returned", word(&r, res::NOSYS_M1), (-syscall::errno::ENOSYS) as u64);
     t.expect_eq("getpid returned", word(&r, res::GETPID), 1);
     t.expect_eq("enosys_count() moved by the probe's two unknown numbers", moved, 2);
+    t.expect_eq("read(9, ..) on a closed fd returned", word(&r, res::READ_BADFD), (-syscall::errno::EBADF) as u64);
 });
 
 ktest!("console.winsz", fn console_winsz(t: &mut TestCtx) {
@@ -866,12 +1012,24 @@ ktest!("console.winsz", fn console_winsz(t: &mut TestCtx) {
     describe(t, &r);
     let ws = word(&r, res::WINSZ);
     let (rows, cols) = (ws & 0xffff, (ws >> 16) & 0xffff);
-    t.note(format_args!("console.winsz: ioctl(1, TIOCGWINSZ) = {} with rows={rows} cols={cols}", word(&r, res::IOCTL) as i64));
+    t.note(format_args!(
+        "console.winsz: ioctl(1, TIOCGWINSZ) = {} with rows={rows} cols={cols}; ioctl(1, 0x1234) = {}",
+        word(&r, res::IOCTL) as i64, word(&r, res::BADIOCTL) as i64
+    ));
     t.expect_eq("the probe's exit status", r.status as u64, 0);
     t.expect_eq("ioctl(TIOCGWINSZ) returned", word(&r, res::IOCTL), 0);
     // CONTRACT §A.4 row 16: 80×25, fixed — the learner's constants are not the oracle.
     t.expect_eq("ws_row", rows, 25);
     t.expect_eq("ws_col", cols, 80);
+    t.expect_eq("ioctl(1, 0x1234), a request the console does not know, returned", word(&r, res::BADIOCTL), (-syscall::errno::ENOTTY) as u64);
+});
+
+ktest!("sys.exit.lowbyte", fn sys_exit_lowbyte(t: &mut TestCtx) {
+    let Some(r) = run_probe(t, unsafe { &ktest09_p_exit }) else { return };
+    describe(t, &r);
+    t.note(format_args!("sys.exit.lowbyte: a program called exit(0x1ff); run returned {}", r.status));
+    t.expect_eq("traps", r.traps, 0);
+    t.expect_eq("run's return value after exit(0x1ff) (its low byte)", r.status as u64, 0xff);
 });
 
 /// What sys.write.efault's ioctl must leave alone: a kernel variable (the
@@ -888,6 +1046,14 @@ static KERNEL_LINE: Lines = Lines(*b"# kernel memory\n");
 /// What fills the straddle buffer's mapped half (the top of the program's
 /// stack) for the same reason; 16 bytes, so every whole chunk ends a line.
 const PROGRAM_LINE: &[u8; 16] = b"# program bytes\n";
+/// Two mapped pages with an unmapped one between: the write from 256 bytes
+/// below the gap runs through it into the page after.
+const HOLE: u64 = 0x200_0000;
+const HOLE_PTR: u64 = HOLE + 0xf00;
+/// A page of the program's mapped without WRITE, and the word in it the
+/// ioctl names.
+const RO: u64 = 0x300_0000;
+const RO_PTR: u64 = RO + 0x100;
 
 ktest!("sys.write.efault", fn sys_write_efault(t: &mut TestCtx) {
     // The HHDM alias of KERNEL_LINE, read off the program's own tables
@@ -896,6 +1062,7 @@ ktest!("sys.write.efault", fn sys_write_efault(t: &mut TestCtx) {
     let canary = CANARY.as_ptr() as u64;
     let straddle = STACK_TOP - 0x800;
     let unmapped: u64 = 0x0000_1000_0000_0000;
+    let mapped = core::cell::Cell::new(None);
     let faults = KFAULTS.load(Ordering::SeqCst);
     KFAULT_ARMED.store(true, Ordering::SeqCst);
     let r = run_probe_with(t, unsafe { &ktest09_p_badptr }, &|p| {
@@ -914,21 +1081,35 @@ ktest!("sys.write.efault", fn sys_write_efault(t: &mut TestCtx) {
         poke(p, res::P_CANARY, canary);
         poke(p, res::P_STRADDLE, straddle);
         poke(p, res::P_UNMAPPED, unmapped);
-        for b in [res::B_HHDM, res::B_HHDM0, res::B_IOCTL, res::B_STRADDLE, res::B_NULL, res::B_UNMAPPED] {
+        // The gap's two neighbours, writable, as text lines; the page
+        // between is never mapped. The read-only page, as text lines too.
+        let placed = map_extra(p, HOLE, true, PROGRAM_LINE)
+            .and_then(|_| map_extra(p, HOLE + 0x2000, true, PROGRAM_LINE))
+            .and_then(|_| map_extra(p, RO, false, PROGRAM_LINE));
+        mapped.set(placed.err());
+        poke(p, res::P_HOLE, HOLE_PTR);
+        poke(p, res::P_RO, RO_PTR);
+        for b in [res::B_HHDM, res::B_HHDM0, res::B_IOCTL, res::B_STRADDLE, res::B_NULL, res::B_UNMAPPED, res::B_HOLE, res::B_RO, res::B_RO_WORD] {
             poke(p, b, NOT_REACHED);
         }
     });
     KFAULT_ARMED.store(false, Ordering::SeqCst);
     let Some(r) = r else { return };
+    if let Some(why) = mapped.get() {
+        t.fail(format_args!("the test could not map its own pages beside the probe: {why}"));
+        return;
+    }
     describe(t, &r);
     let hhdm_ptr = hhdm_at.get();
-    let cases: [(&str, u64, usize); 6] = [
+    let cases: [(&str, u64, usize); 8] = [
         ("write(1, <HHDM>, 16)", hhdm_ptr, res::B_HHDM),
         ("write(1, <HHDM>, 0)", hhdm_ptr, res::B_HHDM0),
         ("ioctl(1, TIOCGWINSZ, <a kernel variable>)", canary, res::B_IOCTL),
         ("write(1, <4096 bytes from 2 KiB below the stack's top>, 4096)", straddle, res::B_STRADDLE),
         ("write(1, NULL, 16)", 0, res::B_NULL),
         ("write(1, <unmapped user half>, 16)", unmapped, res::B_UNMAPPED),
+        ("write(1, <4608 bytes: 256 mapped, a page never mapped, 256 mapped>, 4608)", HOLE_PTR, res::B_HOLE),
+        ("ioctl(1, TIOCGWINSZ, <a page the program may read but not write>)", RO_PTR, res::B_RO),
     ];
     for (what, ptr, off) in cases {
         let got = word(&r, off);
@@ -951,6 +1132,11 @@ ktest!("sys.write.efault", fn sys_write_efault(t: &mut TestCtx) {
     }
     t.expect_eq("the kernel variable the ioctl named, word 0, afterwards", CANARY[0].load(Ordering::SeqCst), 0x5b00_ca4a_4157_0001);
     t.expect_eq("the kernel variable the ioctl named, word 1, afterwards", CANARY[1].load(Ordering::SeqCst), 0x5b00_ca4a_4157_0002);
+    // The read-only page as the program read it back after its ioctl.
+    let ro = word(&r, res::B_RO_WORD);
+    if ro != NOT_REACHED {
+        t.expect_eq("the read-only page's word the ioctl named, as the program read it afterwards", ro, rd::<8>(PROGRAM_LINE, 0));
+    }
 });
 
 ktest!("sys.entry.flags", fn sys_entry_flags(t: &mut TestCtx) {
@@ -1009,6 +1195,9 @@ ktest!("sse.usable", fn sse_usable(t: &mut TestCtx) {
     TS_ARMED.store(true, Ordering::SeqCst);
     let r = run_probe(t, unsafe { &ktest09_p_sse });
     TS_ARMED.store(false, Ordering::SeqCst);
+    // How the kernel left CR0 and CR4 for ring 3, before the vehicle's own
+    // `clts` below touches CR0.
+    let (cr0, cr4) = cr0_cr4();
     cr0_ts(false);
     let Some(r) = r else { return };
     describe(t, &r);
@@ -1036,6 +1225,24 @@ ktest!("sse.usable", fn sse_usable(t: &mut TestCtx) {
     t.expect_eq("addss 1.5 + 1.5", word(&r, res::SCALAR) & 0xffff_ffff, 0x4040_0000);
     t.expect_eq("addps {1,2} + itself", word(&r, res::PACKED), 0x4080_0000_4000_0000);
     t.expect_eq("addps {3,4} + itself", word(&r, res::PACKED + 8), 0x4100_0000_40c0_0000);
+    // Every general register zero at the first instruction (a program
+    // that reads rdx as an atexit function, as the System V ABI says, must
+    // find none).
+    const REGS: [&str; 15] = ["rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    for (i, name) in REGS.iter().enumerate() {
+        let v = word(&r, res::GPRS + 8 * i);
+        if v != 0 {
+            t.fail(format_args!("{name} at the program's first instruction: observed {v:#x}, expected 0"));
+        }
+    }
+    // An empty x87 stack, as `fninit` leaves it: TOP 0, every tag empty.
+    let fsw = word(&r, res::FENV + 4) & 0xffff;
+    let ftw = word(&r, res::FENV + 8) & 0xffff;
+    t.note(format_args!("sse.usable: x87 status word {fsw:#x} (TOP {}), tag word {ftw:#x}; CR0 {cr0:#x}, CR4 {cr4:#x} as the program ran", (fsw >> 11) & 7));
+    t.expect_eq("the x87 stack's TOP at entry", (fsw >> 11) & 7, 0);
+    t.expect_eq("the x87 tag word at entry (every register empty)", ftw, 0xffff);
+    t.expect_eq("CR0.MP while the program ran (wait honours TS)", (cr0 >> 1) & 1, 1);
+    t.expect_eq("CR4.OSXMMEXCPT while the program ran (SIMD exceptions as #XM)", (cr4 >> 10) & 1, 1);
 });
 
 ktest!("gp.user.u1", fn gp_user_u1(t: &mut TestCtx) {
@@ -1065,6 +1272,66 @@ ktest!("gp.user.u1", fn gp_user_u1(t: &mut TestCtx) {
     }
 });
 
+/// Linux's O_RDWR (asm-generic/fcntl.h): the console opens read-write.
+const O_RDWR: u32 = 2;
+/// How many times file.refs.balanced opens a console file and drops it again:
+/// more than any pool of open files a kernel keeps, so a file whose last
+/// reference is dropped must be free to open again.
+const REOPENS: u64 = 64;
+
+// The hand-kept count behind FileRef (task 3): one reference per FileRef,
+// `clone` adds one, `drop` gives one back, and the last drop frees the file.
+// Read through `refs()` only, outside any program (lab 10's vehicle reads it
+// the same way); the reopening runs only once the counts came out right, so
+// a kernel that never gives a file back is told so here, not by every later
+// program finding no file for its fds.
+ktest!("file.refs.balanced", fn file_refs_balanced(t: &mut TestCtx) {
+    let f = match FileRef::open(FileObj::CONSOLE, O_RDWR) {
+        Ok(f) => f,
+        Err(e) => {
+            t.fail(format_args!("opening a file on the console returned error {e}"));
+            return;
+        }
+    };
+    let one = f.refs();
+    let c = f.clone();
+    let two = f.refs();
+    drop(c);
+    let back = f.refs();
+    t.note(format_args!("file.refs.balanced: refs() of a console file just opened {one}, after one clone {two}, after dropping the clone {back}"));
+    t.expect_eq("refs() of a file just opened", one as u64, 1);
+    t.expect_eq("refs() after one clone", two as u64, 2);
+    t.expect_eq("refs() after the clone dropped", back as u64, 1);
+    drop(f);
+    if (one, two, back) != (1, 2, 1) {
+        return;
+    }
+    // Every reference dropped: the file is free, so opening and dropping one
+    // file at a time never runs out.
+    let mut opened = 0u64;
+    for _ in 0..REOPENS {
+        match FileRef::open(FileObj::CONSOLE, O_RDWR) {
+            Ok(g) => {
+                let n = g.refs();
+                drop(g);
+                if n != 1 {
+                    t.fail(format_args!("file.refs.balanced: open number {} after the first file was dropped: refs() {n}, expected 1", opened + 1));
+                    return;
+                }
+                opened += 1;
+            }
+            Err(e) => {
+                t.fail(format_args!(
+                    "file.refs.balanced: with every earlier file dropped, open number {} returned error {e}: a file whose last reference was dropped was never freed",
+                    opened + 1
+                ));
+                return;
+            }
+        }
+    }
+    t.note(format_args!("file.refs.balanced: {opened} console files opened and dropped one at a time, each at refs() 1"));
+});
+
 fn prelude() {
     let (k, i, _) = shim::stacks();
     gdt::init(k, i);
@@ -1087,7 +1354,7 @@ fn prelude() {
 unsafe extern "C" fn _start() -> ! {
     let _bi = shim::boot_info();
     serial::init();
-    // N counts both halves: `hi`'s row plus the seven registered here.
+    // N counts both halves: `hi`'s row plus the nine registered here.
     ktap::begin(ktap::tests().len() + 1);
     prelude();
     run_hi();

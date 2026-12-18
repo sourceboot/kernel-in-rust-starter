@@ -600,6 +600,12 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
             sched::yield_now();
         }
         let alone = sched::switches().wrapping_sub(a0);
+        // And one more yield with interrupts off (G4349): with no other task ready nothing
+        // switches, and yield_now gives IF back as it found it, off.
+        let was = irq_off();
+        sched::yield_now();
+        let alone_ifon = if_on();
+        irq_restore(was);
         // Ticks with nobody else ready: back at 1000 Hz, this task spins
         // without yielding through LONE_TICKS ticks, and each one finds no
         // task to switch to, so the count stays put.
@@ -691,6 +697,11 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
         } else if lone != 0 {
             t.fail(format_args!(
                 "{lticks} ticks with no other task ready switched nothing, but sched::switches() moved {lone}: switches() counts ticks, not switches"
+            ));
+        }
+        if others == 0 && alone_ifon {
+            t.fail(format_args!(
+                "yield_now returned with interrupts on, though this task called it with them off and no other task was ready: yield_now must give IF back as it found it"
             ));
         }
         if done < n {
@@ -1064,13 +1075,79 @@ ktest!("task.switch.callee_saved", fn callee_saved(t: &mut TestCtx) {
     }
 });
 
+// ── task.spawn.aligned ───────────────────────────────────────────────────
+
+/// 16 bytes the compiler must place 16-aligned.
+#[repr(C, align(16))]
+struct Align16([u64; 2]);
+
+static AL_OFF: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A spawned task's function with a 16-aligned local. The compiler places it at an offset
+/// from `rsp` fixed on the psABI's promise that the stack was 16-aligned at the call into this
+/// function (§3.2.2), so its address mod 16 is how far off that the stack the task was entered
+/// on was. The address is taken as a number and passed through `black_box`, so the compiler
+/// cannot answer `% 16` from the type's alignment.
+fn aligned_task() {
+    let a = Align16([0; 2]);
+    let at = core::hint::black_box(&a as *const Align16 as u64);
+    AL_OFF.store(at % 16, Ordering::SeqCst);
+    task::exit()
+}
+
+ktest!("task.spawn.aligned", fn spawn_aligned(t: &mut TestCtx) {
+    let a = task::spawn(aligned_task);
+    let ran = wait_for(|| AL_OFF.load(Ordering::SeqCst) != u64::MAX, 1000, true);
+    let gone = reap(&[a], 1000);
+    if !ran {
+        t.fail(format_args!("a spawned task never ran within 1 s while the boot task yielded"));
+        return;
+    }
+    let off = AL_OFF.load(Ordering::SeqCst);
+    t.note(format_args!(
+        "task.spawn.aligned: a spawned task's function was entered on a stack {off} bytes off 16-byte alignment"
+    ));
+    if off != 0 {
+        t.fail(format_args!(
+            "a spawned task's function was entered on a stack {off} bytes off 16-byte alignment: the trampoline's `call` must run on a 16-byte-aligned stack"
+        ));
+    }
+    t.expect(gone, "the spawned task gone from the task table within 1 s of finishing");
+});
+
 // ── task.return.dies (after the registered rows) ─────────────────────────
 
 const RETURN_ID: &str = "task.return.dies";
 static R_RAN: AtomicBool = AtomicBool::new(false);
 static S_RAN: AtomicBool = AtomicBool::new(false);
+/// What the returning task read of the table as it ran (G4348): how many tasks were Running,
+/// and the boot flow's state (`state_word`).
+static R_RUNNING: AtomicU64 = AtomicU64::new(u64::MAX);
+static R_BOOT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A task's state as a word for a static: 0 gone, 1 Ready, 2 Running, 3 Dead, 4 any other
+/// state the learner's enum has.
+fn state_word(s: Option<&State>) -> u64 {
+    match s {
+        None => 0,
+        Some(s) if *s == State::Ready => 1,
+        Some(s) if *s == State::Running => 2,
+        Some(s) if *s == State::Dead => 3,
+        Some(_) => 4,
+    }
+}
+
+fn state_name(w: u64) -> &'static str {
+    ["gone from the table", "Ready", "Running", "Dead", "another state"][w.min(4) as usize]
+}
 
 fn returns() {
+    let (running, boot) = task::with_table(|tt| {
+        let n = tt.tasks.iter().filter(|x| x.state == State::Running).count() as u64;
+        (n, state_word(tt.tasks.iter().find(|x| x.id == Tid(0)).map(|x| &x.state)))
+    });
+    R_RUNNING.store(running, Ordering::SeqCst);
+    R_BOOT.store(boot, Ordering::SeqCst);
     R_RAN.store(true, Ordering::SeqCst);
 }
 
@@ -1098,8 +1175,32 @@ fn return_dies(n: usize) {
     } else {
         ktap::note(format_args!("{RETURN_ID}: the task returned from its function; it was gone from the task table {ms} ms later"));
     }
-    // A second task after the first: the kernel still schedules.
+    // While it ran (G4348): exactly one task Running, and the boot flow, which waited for it
+    // off the CPU, Ready.
+    if ran {
+        let (running, boot) = (R_RUNNING.load(Ordering::SeqCst), R_BOOT.load(Ordering::SeqCst));
+        if running != 1 {
+            failed = true;
+            ktap::note(format_args!(
+                "{RETURN_ID}: while the spawned task ran, {running} tasks in the table read Running: exactly one task, the one on the CPU, is Running"
+            ));
+        }
+        if boot != 1 {
+            failed = true;
+            ktap::note(format_args!(
+                "{RETURN_ID}: while the spawned task ran, the boot flow, off the CPU and waiting for it, read {}, not Ready",
+                state_name(boot)
+            ));
+        }
+    }
+    // A second task after the first: the kernel still schedules, under a new id (G4351).
     let s = task::spawn(after);
+    if s == r {
+        failed = true;
+        ktap::note(format_args!(
+            "{RETURN_ID}: spawn handed out {s:?} again, the id of the task that had returned and been freed: a task's id is never reused"
+        ));
+    }
     if !wait_for(|| S_RAN.load(Ordering::SeqCst), 1000, true) {
         failed = true;
         ktap::note(format_args!("{RETURN_ID}: a task spawned after that one never ran within 1 s"));
