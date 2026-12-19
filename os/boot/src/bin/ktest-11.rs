@@ -97,9 +97,44 @@ fn wait_for(done: impl Fn() -> bool, ms: u64, yielding: bool) -> bool {
     }
 }
 
+/// Whether no entry of the task table carries `id`: read from `tasks`
+/// itself, not from the kernel's own `task::state` (decision B144: a task
+/// kept in the table is not gone, whatever `state` says of it).
+fn gone(id: Tid) -> bool {
+    task::with_table(|tt| tt.tasks.iter().all(|x| x.id != id))
+}
+
+/// The state the task table's own entry for `id` holds, if it has one.
+fn table_state(id: Tid) -> Option<State> {
+    task::with_table(|tt| tt.tasks.iter().find(|x| x.id == id).map(|x| x.state))
+}
+
 /// Yield until every task in `ids` is gone from the table (at most `ms`).
 fn reap(ids: &[Tid], ms: u64) -> bool {
-    wait_for(|| ids.iter().all(|&id| task::state(id).is_none()), ms, true)
+    wait_for(|| ids.iter().all(|&id| gone(id)), ms, true)
+}
+
+/// Every id `task::spawn` handed this run, in order: what "this run
+/// spawned" means where the token row reads the run queue (B144). Sized from
+/// the spawn sites below (14, each reached at most once a run); a spawn past
+/// the end stops the run loudly rather than leave an id out, which the row
+/// would then count as a task this run did not spawn.
+const MAX_SPAWNS: usize = 16;
+static SPAWNED: [AtomicU64; MAX_SPAWNS] = [const { AtomicU64::new(u64::MAX) }; MAX_SPAWNS];
+static NSPAWNED: AtomicU64 = AtomicU64::new(0);
+
+/// `task::spawn`, with the id recorded in SPAWNED.
+fn spawn(f: fn()) -> Tid {
+    let id = task::spawn(f);
+    let i = NSPAWNED.fetch_add(1, Ordering::SeqCst) as usize;
+    assert!(i < MAX_SPAWNS, "ktest-11: more than {MAX_SPAWNS} spawns in one run; raise MAX_SPAWNS");
+    SPAWNED[i].store(id.0, Ordering::SeqCst);
+    id
+}
+
+fn spawned_here(id: Tid) -> bool {
+    let n = (NSPAWNED.load(Ordering::SeqCst) as usize).min(MAX_SPAWNS);
+    SPAWNED[..n].iter().any(|s| s.load(Ordering::SeqCst) == id.0)
 }
 
 // ── Interrupts off around what must not be cut ───────────────────────────
@@ -261,8 +296,8 @@ fn count_b() {
 
 ktest!("task.preempt.counter", fn preempt_counter(t: &mut TestCtx) {
     let t0 = ticks();
-    let a = task::spawn(count_a);
-    let b = task::spawn(count_b);
+    let a = spawn(count_a);
+    let b = spawn(count_b);
     let both = wait_for(|| CDONE[0].load(Ordering::SeqCst) && CDONE[1].load(Ordering::SeqCst), 3000, true);
     let gone = reap(&[a, b], 1000);
     let (ca, cb) = (CNT[0].load(Ordering::SeqCst), CNT[1].load(Ordering::SeqCst));
@@ -312,7 +347,7 @@ fn probe_isr() {
 }
 
 ktest!("task.eoi_before_switch", fn eoi_before_switch(t: &mut TestCtx) {
-    let p = task::spawn(probe_isr);
+    let p = spawn(probe_isr);
     // Spin, never yield: the only way into the task, either time, is a tick.
     let ran = wait_for(|| P_ISR.load(Ordering::SeqCst) != u64::MAX, 1000, false);
     let back = ran && wait_for(|| P_ISR2.load(Ordering::SeqCst) != u64::MAX, 1000, false);
@@ -514,8 +549,8 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
     pit(0);
     let s0 = sched::switches();
     let mut c = Clock::new();
-    let x = task::spawn(ping);
-    let y = task::spawn(pong);
+    let x = spawn(ping);
+    let y = spawn(pong);
     // This task's own yields, as the token tasks count theirs: `live` while
     // a token task has not finished (it is Ready, so each one switches),
     // `all` in total, the reap's included.
@@ -537,7 +572,7 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
     PSTOP.store(true, Ordering::SeqCst);
     let r0 = c.ms();
     let gone = loop {
-        if task::state(x).is_none() && task::state(y).is_none() {
+        if gone(x) && gone(y) {
             break true;
         }
         if c.ms() - r0 >= 1000 {
@@ -579,6 +614,21 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
     t.note(format_args!(
         "task.1000.switches: the two token tasks yielded {ip} and {iq} times and this task {live} times while they ran ({all} in all, over {wms} ms)"
     ));
+    // With every task this run spawned gone, what the run queue still holds
+    // (decision B144): a yield switches to a queued task, so a task in the
+    // queue that this run did not spawn (an idle task kept there, say) takes
+    // turns in every count below. Read here, before the ceiling, so such a
+    // kernel is told that, not that switches() miscounts.
+    if fine {
+        let queued: Vec<Tid> =
+            task::with_table(|tt| tt.ready.iter().copied().filter(|&id| id != tt.current && !spawned_here(id)).collect());
+        if !queued.is_empty() {
+            fine = false;
+            t.fail(format_args!(
+                "with every task this run spawned gone, the run queue still held {queued:?}, which this run did not spawn: with nothing else to run, the run queue is empty, and an idle task stays out of it"
+            ));
+        }
+    }
     if fine && !PTIMEOUT.load(Ordering::SeqCst) && (sw < lo || sw > hi) {
         fine = false;
         t.fail(format_args!(
@@ -587,26 +637,25 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
         ));
     }
     t.expect(gone, "both yielding tasks gone from the task table within 1 s of finishing");
-    // switches() from above: with nobody else ready a yield switches to no
-    // one, so the count stays put; with one partner that yields straight
+    // switches() from above: with nobody else in the run queue a yield
+    // switches to no one, so the count stays put; with one partner that yields straight
     // back, each of this task's yields is two switches, plus two for each
     // tick that lands while this task runs between yields (at 18.2 Hz).
     // Counted on the way out or on the way in, the totals are the same.
     if fine {
         let n = 64 + bound % 64;
-        let others = task::with_table(|tt| tt.tasks.iter().filter(|x| x.id != tt.current && x.state == State::Ready).count());
         let a0 = sched::switches();
         for _ in 0..n {
             sched::yield_now();
         }
         let alone = sched::switches().wrapping_sub(a0);
-        // And one more yield with interrupts off (G4349): with no other task ready nothing
-        // switches, and yield_now gives IF back as it found it, off.
+        // And one more yield with interrupts off (G4349): with no other task in the run queue
+        // nothing switches, and yield_now gives IF back as it found it, off.
         let was = irq_off();
         sched::yield_now();
         let alone_ifon = if_on();
         irq_restore(was);
-        // Ticks with nobody else ready: back at 1000 Hz, this task spins
+        // Ticks with nobody else in the run queue: back at 1000 Hz, this task spins
         // without yielding through LONE_TICKS ticks, and each one finds no
         // task to switch to, so the count stays put.
         pit(irq::PIT_DIVISOR);
@@ -620,7 +669,7 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
         let lticks = ticks().wrapping_sub(t0);
         let lms = lc.ms();
         pit(0);
-        let b = task::spawn(bounce);
+        let b = spawn(bounce);
         let b0 = sched::switches();
         let mut c = Clock::new();
         let mut done = 0;
@@ -678,17 +727,15 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
         let bgone = reap(&[b], 1000);
         let slack = 2 * (ms * SLOW_HZ / 1000 + 2);
         t.note(format_args!(
-            "task.1000.switches: {n} yields with no other task ready moved sched::switches() by {alone}; {done} yields to one partner that yields straight back moved it by {pair} in {ms} ms ({} expected, up to {} with the ticks of that time)",
+            "task.1000.switches: {n} yields with no other task in the run queue moved sched::switches() by {alone}; {done} yields to one partner that yields straight back moved it by {pair} in {ms} ms ({} expected, up to {} with the ticks of that time)",
             2 * done, 2 * done + slack
         ));
         t.note(format_args!(
-            "task.1000.switches: with no other task ready, {lticks} ticks at 1000 Hz in {lms} ms while this task spun moved sched::switches() by {lone}"
+            "task.1000.switches: with no other task in the run queue, {lticks} ticks at 1000 Hz in {lms} ms while this task spun moved sched::switches() by {lone}"
         ));
-        if others != 0 {
-            t.fail(format_args!("with every task this run spawned gone, {others} other task(s) in the table were still Ready"));
-        } else if alone != 0 {
+        if alone != 0 {
             t.fail(format_args!(
-                "{n} calls to yield_now with no other task ready moved sched::switches() by {alone}: switches() counts something other than switches"
+                "{n} calls to yield_now with no other task in the run queue moved sched::switches() by {alone}: switches() counts something other than switches"
             ));
         } else if lticks < LONE_TICKS {
             t.fail(format_args!(
@@ -696,12 +743,12 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
             ));
         } else if lone != 0 {
             t.fail(format_args!(
-                "{lticks} ticks with no other task ready switched nothing, but sched::switches() moved {lone}: switches() counts ticks, not switches"
+                "{lticks} ticks with no other task in the run queue switched nothing, but sched::switches() moved {lone}: switches() counts ticks, not switches"
             ));
         }
-        if others == 0 && alone_ifon {
+        if alone_ifon {
             t.fail(format_args!(
-                "yield_now returned with interrupts on, though this task called it with them off and no other task was ready: yield_now must give IF back as it found it"
+                "yield_now returned with interrupts on, though this task called it with them off and the run queue held no other task: yield_now must give IF back as it found it"
             ));
         }
         if done < n {
@@ -772,8 +819,8 @@ ktest!("task.1000.switches", fn thousand_switches(t: &mut TestCtx) {
         // fails here too. Each edge reads switches(), TICKS and the partners'
         // runs together with interrupts off (G1841), so no tick falls between
         // the three reads.
-        let c1 = task::spawn(trio0);
-        let c2 = task::spawn(trio1);
+        let c1 = spawn(trio0);
+        let c2 = spawn(trio1);
         let (t0, k0, q0) = quiet(|| (sched::switches(), ticks(), truns()));
         let mut tc = Clock::new();
         let (mut seen, mut outs) = (q0, 0u64);
@@ -884,8 +931,8 @@ ktest!("task.fs_fxsave.saved", fn fs_fxsave(t: &mut TestCtx) {
         let id = ["task.fs_fxsave.saved/xmm0.lo", "task.fs_fxsave.saved/xmm0.hi", "task.fs_fxsave.saved/xmm1.lo", "task.fs_fxsave.saved/xmm1.hi"][i];
         s.store(t.derived(id), Ordering::SeqCst);
     }
-    let a = task::spawn(fx_a);
-    let b = task::spawn(fx_b);
+    let a = spawn(fx_a);
+    let b = spawn(fx_b);
     let both = wait_for(|| FDONE[0].load(Ordering::SeqCst) && FDONE[1].load(Ordering::SeqCst), 4000, true);
     let gone = reap(&[a, b], 1000);
     let want = want_xmm();
@@ -1011,7 +1058,7 @@ ktest!("task.switch.callee_saved", fn callee_saved(t: &mut TestCtx) {
     // No tick while the two tasks trade the CPU outside the scheduler.
     let mask = serial::in8(0x21);
     serial::out8(0x21, mask | 1);
-    let b = task::spawn(cs_partner);
+    let b = spawn(cs_partner);
     // Out of the run queue (only this row enters it), and what the table
     // says now, to be put back.
     let saved = task::with_table(|tt| {
@@ -1096,7 +1143,7 @@ fn aligned_task() {
 }
 
 ktest!("task.spawn.aligned", fn spawn_aligned(t: &mut TestCtx) {
-    let a = task::spawn(aligned_task);
+    let a = spawn(aligned_task);
     let ran = wait_for(|| AL_OFF.load(Ordering::SeqCst) != u64::MAX, 1000, true);
     let gone = reap(&[a], 1000);
     if !ran {
@@ -1158,7 +1205,7 @@ fn after() {
 /// `task.return.dies` (plain), KTAP number `n`, printed here.
 fn return_dies(n: usize) {
     let mut failed = false;
-    let r = task::spawn(returns);
+    let r = spawn(returns);
     let ran = wait_for(|| R_RAN.load(Ordering::SeqCst), 1000, true);
     let mut c = Clock::new();
     let gone = reap(&[r], 1000);
@@ -1169,8 +1216,8 @@ fn return_dies(n: usize) {
     } else if !gone {
         failed = true;
         ktap::note(format_args!(
-            "{RETURN_ID}: the task returned from its function and is still in the task table 1 s later (state {:?}): returning does not end a task, or nothing frees a dead one",
-            task::state(r)
+            "{RETURN_ID}: the task returned from its function and is still in the task table 1 s later (its entry's state {:?}): returning does not end a task, or nothing frees a dead one",
+            table_state(r)
         ));
     } else {
         ktap::note(format_args!("{RETURN_ID}: the task returned from its function; it was gone from the task table {ms} ms later"));
@@ -1194,7 +1241,7 @@ fn return_dies(n: usize) {
         }
     }
     // A second task after the first: the kernel still schedules, under a new id (G4351).
-    let s = task::spawn(after);
+    let s = spawn(after);
     if s == r {
         failed = true;
         ktap::note(format_args!(

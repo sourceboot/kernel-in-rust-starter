@@ -36,10 +36,16 @@
 //!         `VmaList::insert` on ranges handed out of order, then an overlap,
 //!         an unaligned and an empty range — *added 2026-10-19, s12
 //!         widening round*)
-//!   13    `kill.ud_gp.routed` (this vehicle, last: a `proc::init` that
-//!         misses a vector ends the run in lab 05's default, and only this
-//!         row is lost; #DE, #DB and the #XM tripwire added 2026-11-02,
+//!   13    `kill.ud_gp.routed` (this vehicle: a `proc::init` that misses a
+//!         vector ends the run in lab 05's default, and only this row and
+//!         the next are lost; #DE, #DB and the #XM tripwire added 2026-11-02,
 //!         G1897)
+//!   14    `proc.spawn.refuses` (this vehicle, last: an argv of one 3,500-byte
+//!         string, which fits the stack's top page, accepted and run to
+//!         exit(0); four images that break one flat-image rule each, refused
+//!         with -ENOEXEC; then an argv of one 40 KiB string, refused with
+//!         -E2BIG, a second time with the free frames as they were — *added
+//!         2026-12-17, sprint 21 #325; the argv that fits, fix round 1*)
 //!
 //! `ring3.cs.rpl` appears twice. The judge looks only at the rubric's ids
 //! and passes one only when exactly one result line names it, so the pair
@@ -77,7 +83,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering}
 use kernel::addr::{PhysAddr, VirtAddr};
 use kernel::idt;
 use kernel::ktap;
-use kernel::mm::{self, KillReason};
+use kernel::mm::{self, pf, KillReason};
+use kernel::idt::TrapFrame;
 use kernel::paging;
 use kernel::proc::{self, KillLine, Pid, Vma, VmaKind, VmaList};
 use kernel::task::{self, Tid};
@@ -93,7 +100,7 @@ const HEAP_START: u64 = 0xffff_ffff_d000_0000;
 const HEAP_PAGES: usize = 16;
 const PM_HZ: u64 = 3_579_545;
 
-const PLAN: usize = 13;
+const PLAN: usize = 14;
 const ORDER_ID: &str = "proc.two.aspaces.order";
 const N_ORDER: usize = 3;
 const N_BADNUM: &str = "4";
@@ -142,6 +149,8 @@ const INSERT_ID: &str = "vma.insert.sorted";
 const N_INSERT: usize = 12;
 const ROUTED_ID: &str = "kill.ud_gp.routed";
 const N_ROUTED: usize = 13;
+const SPAWN_ID: &str = "proc.spawn.refuses";
+const N_SPAWN: usize = 14;
 /// What hostile-kwrite stores to: HHDM + 0x1000, present, U = 0.
 const KADDR: u64 = 0xffff_8000_0000_1000;
 
@@ -393,6 +402,19 @@ fn spawn_and_look(nonce: &str, first: [&str; 2]) -> (Option<(Pid, Pid)>, bool) {
             if ra != sa.root || rb != sb.root {
                 fail(format_args!("a process's recorded root differs from its task's address space"));
             }
+            let guard = proc::STACK_TOP - (proc::STACK_PAGES + 1) * 4096;
+            for (pid, root) in [(a, ra), (b, rb)] {
+                if leaf_entry(root, proc::BASE).is_some_and(|e| e & 2 != 0) {
+                    fail(format_args!("pid {}'s text page at {:#x} is mapped writable; its text is read-only", pid.0, proc::BASE));
+                }
+                if leaf_entry(root, guard).is_some() {
+                    fail(format_args!(
+                        "pid {}'s page at {guard:#x}, the guard page below its {} stack pages, is mapped; the guard page is never mapped",
+                        pid.0,
+                        proc::STACK_PAGES
+                    ));
+                }
+            }
             for (pid, f) in [(a, fa), (b, fb)] {
                 let page = &HI[..HI.len().min(4096)];
                 // SAFETY: the frame behind a mapped user page, read through the HHDM.
@@ -405,6 +427,25 @@ fn spawn_and_look(nonce: &str, first: [&str; 2]) -> (Option<(Pid, Pid)>, bool) {
         _ => fail(format_args!("a process's task has no address space with {:#x} mapped", proc::BASE)),
     }
     (Some((a, b)), ok)
+}
+
+/// The entry that maps `va` in the space rooted at `root` (a 4 KiB page's,
+/// or a large page's), or `None` when an entry on the way is not present.
+fn leaf_entry(root: PhysAddr, va: u64) -> Option<u64> {
+    const M: u64 = 0x000f_ffff_ffff_f000;
+    let mut t = root.0;
+    for shift in [39u32, 30, 21, 12] {
+        // SAFETY: a page table of a process that has not run yet, through the HHDM; the index is below 512.
+        let e = unsafe { paging::hhdm(PhysAddr(t)).as_ptr::<u64>().add(((va >> shift) & 511) as usize).read_volatile() };
+        if e & 1 == 0 {
+            return None;
+        }
+        if shift == 12 || e & (1 << 7) != 0 {
+            return Some(e);
+        }
+        t = e & M;
+    }
+    None
 }
 
 /// Two `hi` instances, both spawned before either runs. Which argv index
@@ -487,11 +528,26 @@ fn kwrite(nonce: &str) -> bool {
         note(format_args!("{KWRITE_ID}: {why}"));
     };
     let idx = format!("{N_KWRITE}");
-    let Some(p) = spawn(KWRITE, &["hostile-kwrite", nonce, &idx]) else {
-        fail(format_args!("hostile-kwrite could not be spawned"));
-        return false;
+    // The serial port is tapped from the spawn to the end (as `routed` does),
+    // for the kill line the kernel prints.
+    let p = quiet(|| {
+        tap::arm();
+        let p = proc::spawn_user(KWRITE, &["hostile-kwrite", nonce, &idx]);
+        if p.is_err() {
+            tap::disarm();
+        }
+        p
+    });
+    let p = match p {
+        Ok(p) => p,
+        Err(e) => {
+            fail(format_args!("hostile-kwrite could not be spawned: proc::spawn_user returned -{e}"));
+            return false;
+        }
     };
-    if !wait_exit(&[p], 5000) {
+    let ended = wait_exit(&[p], 5000);
+    let cap = quiet(tap::disarm);
+    if !ended {
         fail(format_args!("pid {} did not end within 5 s of a store to {KADDR:#x}", p.0));
         return false;
     }
@@ -535,6 +591,10 @@ fn kwrite(nonce: &str) -> bool {
                 fail(format_args!("KillLine's field {} differs from the kill line's (expected the {} field)", i + 2, w.split('=').next().unwrap_or("")));
             }
         }
+    }
+    let text = String::from_utf8_lossy(&cap);
+    if !text.split('\n').any(|l| l.trim_end_matches('\r').starts_with("kill:")) {
+        fail(format_args!("no kill line came out on the serial port while pid {} was killed for its store to {KADDR:#x}", p.0));
     }
     ok
 }
@@ -796,7 +856,7 @@ fn vma_covers() -> bool {
             return false;
         }
     }
-    let cases: [(u64, usize, u8, bool, &str); 10] = [
+    let cases: [(u64, usize, u8, bool, &str); 12] = [
         (0x40_0000, 0x2000, READ, true, "a read of all of Text"),
         (0x40_0100, 0x10, WRITE, false, "a write into Text, which is read+exec: covers must ask each VMA for the bits of need"),
         (0x40_0100, 0x10, EXEC, true, "an exec inside Text"),
@@ -807,6 +867,8 @@ fn vma_covers() -> bool {
         (0x40_5800, 0x10, READ, false, "a read inside the gap, which no VMA holds"),
         (0x40_0000, 0x7000, READ, false, "a read of the whole extent, gap included"),
         (0x40_6ff8, 0x10, READ, false, "a read past the last VMA's end"),
+        (0x40_5000, 0, READ, true, "an empty range, which is covered wherever it starts"),
+        (0x40_6000, usize::MAX, READ, false, "a range whose end runs past the top of the address space"),
     ];
     let mut right = 0;
     for (start, len, need, want, what) in cases {
@@ -832,20 +894,27 @@ const NOVMA_MSG: &[u8; 16] = b"\n# not in a VMA\n";
 /// What the vehicle puts in the last 16 bytes of the probe's text page, for
 /// the same reason: the second `write` starts there.
 const TEXT_TAIL: &[u8; 16] = b"\n# end of Text \n";
-/// Three calls, each of which must return -EFAULT (-14): `write(1, NOVMA_VA,
-/// 16)`; `write(1, BASE+0xff0, 32)`, which starts in the text VMA and runs
-/// into `NOVMA_VA`; `ioctl(1, TIOCGWINSZ, BASE)`, a store into the text VMA,
-/// which is readable and executable but not writable. `exit(0)` when all
-/// three are refused, else `exit(2)`, `exit(3)` or `exit(4)` for the first
-/// that was not (`WORK/w3/asm/novma.asm`, nasm -f bin).
+/// Four calls. First `write(1, BASE+0xff0, 16)`, a read of the program's own
+/// text (`TEXT_TAIL`, readable in its VMA), which must return 16; then three
+/// that must each return -EFAULT (-14): `write(1, NOVMA_VA, 16)`;
+/// `write(1, BASE+0xff0, 32)`, which starts in the text VMA and runs into
+/// `NOVMA_VA`; `ioctl(1, TIOCGWINSZ, BASE)`, a store into the text VMA, which
+/// is readable and executable but not writable. `exit(0)` when all four
+/// answer so, else `exit(5)`, `exit(2)`, `exit(3)` or `exit(4)` for the first
+/// that did not (nasm -f bin; each call is `mov eax, nr; mov edi, 1; mov esi,
+/// a; mov edx, b; syscall; cmp rax, want; jne fail_n`, the fails each `mov
+/// edi, n` then `mov eax, 60; syscall`; the first call added 2026-12-17,
+/// sprint 21 #325, G4318).
 const NOVMA_CODE: &[u8] = &[
-    0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x00, 0x10, 0x00, 0x01, 0xba, 0x10, 0x00,
-    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2, 0x75, 0x3c, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00,
-    0x00, 0x00, 0xbe, 0xf0, 0x0f, 0x00, 0x01, 0xba, 0x20, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2,
-    0x75, 0x27, 0xb8, 0x10, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x13, 0x54, 0x00, 0x00, 0xba,
-    0x00, 0x00, 0x00, 0x01, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2, 0x75, 0x12, 0x31, 0xff, 0xeb, 0x13, 0xbf, 0x02,
-    0x00, 0x00, 0x00, 0xeb, 0x0c, 0xbf, 0x03, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xbf, 0x04, 0x00, 0x00, 0x00, 0xb8,
-    0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0xf0, 0x0f, 0x00, 0x01, 0xba, 0x10, 0x00,
+    0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0x10, 0x75, 0x6d, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00,
+    0x00, 0x00, 0xbe, 0x00, 0x10, 0x00, 0x01, 0xba, 0x10, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2,
+    0x75, 0x3c, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0xf0, 0x0f, 0x00, 0x01, 0xba,
+    0x20, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xf2, 0x75, 0x27, 0xb8, 0x10, 0x00, 0x00, 0x00, 0xbf,
+    0x01, 0x00, 0x00, 0x00, 0xbe, 0x13, 0x54, 0x00, 0x00, 0xba, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x05, 0x48, 0x83,
+    0xf8, 0xf2, 0x75, 0x12, 0x31, 0xff, 0xeb, 0x1a, 0xbf, 0x02, 0x00, 0x00, 0x00, 0xeb, 0x13, 0xbf, 0x03, 0x00,
+    0x00, 0x00, 0xeb, 0x0c, 0xbf, 0x04, 0x00, 0x00, 0x00, 0xeb, 0x05, 0xbf, 0x05, 0x00, 0x00, 0x00, 0xb8, 0x3c,
+    0x00, 0x00, 0x00, 0x0f, 0x05,
 ];
 
 /// Set the writable bit on every level of the walk to `va` in the space
@@ -936,7 +1005,8 @@ fn no_vma(nonce: &str) -> bool {
     let ended = wait_exit(&[p], 2000);
     let st = exit_of(p);
     note(format_args!(
-        "{NOVMA_ID}: a program calls write(1, {NOVMA_VA:#x}, 16) on a page mapped for it that no VMA holds, write(1, {:#x}, 32) from its text into that page, and ioctl(1, TIOCGWINSZ, {:#x}) into its text, writable in the page tables but not in its VMA: pid {} {}",
+        "{NOVMA_ID}: a program calls write(1, {:#x}, 16) on its own text, write(1, {NOVMA_VA:#x}, 16) on a page mapped for it that no VMA holds, write(1, {:#x}, 32) from its text into that page, and ioctl(1, TIOCGWINSZ, {:#x}) into its text, writable in the page tables but not in its VMA: pid {} {}",
+        proc::BASE + 0xff0,
         proc::BASE + 0xff0,
         proc::BASE,
         p.0,
@@ -950,6 +1020,7 @@ fn no_vma(nonce: &str) -> bool {
             Some(2) => "write from a page in no VMA was not refused with -EFAULT: the pointer check answered from the page tables, not from the VMA list",
             Some(3) => "write of 32 bytes that start in the text VMA and end in a page no VMA holds was not refused with -EFAULT: the pointer check looked at the first byte, not at the whole range",
             Some(4) => "ioctl(TIOCGWINSZ) storing into the text VMA, which is not writable, was not refused with -EFAULT: the pointer check did not ask for the access the call makes",
+            Some(5) => "write of 16 bytes from its own text, which its VMA lets it read, did not return 16: a call that only reads the buffer needs only read access",
             _ => "the program did not reach its exit",
         };
         fail(format_args!("pid {} ended with {}: its {which}", p.0, status_text(st)));
@@ -990,7 +1061,9 @@ fn vma_insert() -> bool {
     }
     let want4 = [0x40_0000u64, 0x40_2000, 0x40_4000, 0x40_6000];
     let got = starts(&l);
-    if got != want4 {
+    if got.len() != want4.len() {
+        fail(format_args!("after inserting four VMAs starting at 0x406000, 0x400000, 0x404000, 0x402000 in that order, iter gives {} entries, starts {got:x?}: VMAs were merged or lost, where each insert keeps its own entry", got.len()));
+    } else if got != want4 {
         fail(format_args!("after inserting VMAs starting at 0x406000, 0x400000, 0x404000, 0x402000 in that order, iter gives starts {got:x?}, not lowest first"));
     }
     let refusals: [(u64, u64, i64, &str); 7] = [
@@ -1020,7 +1093,9 @@ fn vma_insert() -> bool {
     }
     let want5 = [0x40_0000u64, 0x40_2000, 0x40_4000, 0x40_5000, 0x40_6000];
     let got = starts(&l);
-    if got != want5 {
+    if got.len() != want5.len() {
+        fail(format_args!("after filling the gap at 0x405000, iter gives {} entries, starts {got:x?}, not five: the new VMA was merged with a neighbour it touches, where each insert keeps its own entry", got.len()));
+    } else if got != want5 {
         fail(format_args!("after filling the gap at 0x405000, iter gives starts {got:x?}, not lowest first"));
     }
     note(format_args!(
@@ -1120,7 +1195,7 @@ fn rsp0_follows() {
 /// would with no tap, and the run ends there.
 mod tap {
     use super::*;
-    pub static BUF: [AtomicU8; 1024] = [const { AtomicU8::new(0) }; 1024];
+    pub static BUF: [AtomicU8; 4096] = [const { AtomicU8::new(0) }; 4096];
     pub static LEN: AtomicUsize = AtomicUsize::new(0);
     pub static ON: AtomicBool = AtomicBool::new(false);
     pub static CR4: AtomicUsize = AtomicUsize::new(0);
@@ -1131,6 +1206,38 @@ mod tap {
     static CHAIN_DB: AtomicU64 = AtomicU64::new(0);
     /// The copy of the kernel's IDT the tap runs on.
     static TAP_IDT: [[AtomicU64; 2]; 256] = [const { [AtomicU64::new(0), AtomicU64::new(0)] }; 256];
+    /// The vector of the hook's gate in the tap's IDT, one no lab routes: a
+    /// program's `int 0xa5` runs `hook_fault` in ring 0 on its own task.
+    pub const HOOK_VEC: usize = 0xa5;
+    /// How many times `hook_fault` came back from `mm::fault`.
+    pub static HOOK_BACK: AtomicU64 = AtomicU64::new(0);
+
+    /// The hook's gate: the nine caller-saved registers around a call to
+    /// `hook_fault`, then back to ring 3 (alignment as in `db_tap`).
+    #[unsafe(naked)]
+    extern "C" fn hook_entry() {
+        naked_asm!(
+            "push rax", "push rcx", "push rdx", "push rsi", "push rdi",
+            "push r8", "push r9", "push r10", "push r11",
+            "cld",
+            "call {f}",
+            "pop r11", "pop r10", "pop r9", "pop r8",
+            "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rax",
+            "iretq",
+            f = sym hook_fault,
+        )
+    }
+
+    /// A page fault the kernel itself took, as a #PF handler would pass it
+    /// on: a ring-0 write to a present kernel page (error code 0x3, no
+    /// `pf::USER`), while the program that ran `int 0xa5` is the running
+    /// process. `mm::fault` returns its answer here; nothing is resolved.
+    extern "C" fn hook_fault() {
+        let tf = TrapFrame { regs: [0; 15], vector: 14, error: pf::PRESENT | pf::WRITE, rip: 0, cs: 0x08, rflags: 0x2, rsp: 0, ss: 0x10 };
+        let _ = mm::fault(VirtAddr(KADDR), pf::PRESENT | pf::WRITE, &tf);
+        HOOK_BACK.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// The kernel's IDTR, as `arm` found it.
     static OLD_BASE: AtomicU64 = AtomicU64::new(0);
     static OLD_LIMIT: AtomicU64 = AtomicU64::new(0);
@@ -1242,6 +1349,11 @@ mod tap {
         }
         let (lo, hi) = (TAP_IDT[1][0].load(Ordering::Relaxed), TAP_IDT[1][1].load(Ordering::Relaxed));
         CHAIN_DB.store(gate_offset(lo, hi), Ordering::SeqCst);
+        // The hook: an interrupt gate a program may raise (DPL 3), IST 0, the
+        // kernel's code selector from its vector 1 gate.
+        let h = hook_entry as extern "C" fn() as usize as u64;
+        TAP_IDT[HOOK_VEC][0].store((h & 0xffff) | (lo & 0xffff_0000) | 0xee << 40 | ((h >> 16) & 0xffff) << 48, Ordering::Relaxed);
+        TAP_IDT[HOOK_VEC][1].store(h >> 32, Ordering::Relaxed);
         let (lo, hi) = gate_to(lo, db_tap as extern "C" fn() as usize as u64);
         TAP_IDT[1][0].store(lo, Ordering::Relaxed);
         TAP_IDT[1][1].store(hi, Ordering::Relaxed);
@@ -1406,6 +1518,10 @@ const PROBES: [Probe; 5] = [
     },
 ];
 
+/// `int 0xa5` (the tap's hook: a ring-0 page fault taken on this program's
+/// task), then exit(0).
+const HOOK_CODE: &[u8] = &[0xcd, 0xa5, 0xb8, 0x3c, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
+
 /// The programs of `PROBES`, run one at a time while the tap is armed. Each
 /// must end killed with §A.6's line — its pid, the reason its vector names,
 /// rip from the trap frame, addr 0 — and the signal `wait4` will report.
@@ -1497,6 +1613,367 @@ fn routed(nonce: &str) -> bool {
             }
         }
     }
+    // A page fault the kernel takes in ring 0 while a process runs is the
+    // kernel's, never the program's: `mm::fault` must hand the `Kill` back
+    // and the program must go on to its exit(0).
+    let img = probe_image(HOOK_CODE);
+    let back0 = tap::HOOK_BACK.load(Ordering::SeqCst);
+    let p = quiet(|| {
+        tap::arm();
+        let p = proc::spawn_user(&img, &["kfault-probe", nonce]);
+        if p.is_err() {
+            tap::disarm();
+        }
+        p
+    });
+    match p {
+        Err(e) => fail(format_args!("proc::spawn_user(kfault-probe) returned -{e}")),
+        Ok(p) => {
+            let ended = wait_exit(&[p], 2000);
+            let _ = quiet(tap::disarm);
+            let st = exit_of(p);
+            let back = tap::HOOK_BACK.load(Ordering::SeqCst) - back0;
+            note(format_args!(
+                "{ROUTED_ID}: a program during which the kernel takes a page fault in ring 0 (mm::fault for a write to {KADDR:#x}, error code 0x3: present, write, not user): pid {} {}; mm::fault returned {back} time(s)",
+                p.0,
+                if ended { status_text(st) } else { String::from("did not end within 2 s") }
+            ));
+            if !ended {
+                fail(format_args!("pid {} did not end within 2 s", p.0));
+            } else if st != Some(0) {
+                fail(format_args!(
+                    "pid {} ended with {}, not exit(0): a page fault the kernel took in ring 0 (no pf::USER in its error code) ended the process that was running, where mm::fault returns the Kill to its caller",
+                    p.0,
+                    status_text(st)
+                ));
+            }
+        }
+    }
+    ok
+}
+
+// ── proc.spawn.refuses ───────────────────────────────────────────────────
+
+/// `E2BIG` (7), Linux's errno for arguments that do not fit.
+const E2BIG: i64 = 7;
+
+/// One image `spawn_user` must refuse: the PT_LOAD and entry it carries.
+struct BadImage {
+    name: &'static str,
+    /// What is wrong with it, for the notes.
+    what: &'static str,
+    entry: u64,
+    off: u64,
+    va: u64,
+    filesz: u64,
+    memsz: u64,
+}
+
+/// Four images, each breaking one rule of the flat image (lesson: one
+/// PT_LOAD, at file offset 0, placed at `BASE`, `p_filesz == p_memsz`, the
+/// entry inside it) and keeping the others.
+const BAD_IMAGES: [BadImage; 4] = [
+    BadImage {
+        name: "vaddr-probe",
+        what: "whose one PT_LOAD is placed at BASE + 0x1000, not at BASE",
+        entry: proc::BASE + 0x1200,
+        off: 0,
+        va: proc::BASE + 0x1000,
+        filesz: 0x2000,
+        memsz: 0x2000,
+    },
+    BadImage {
+        name: "offset-probe",
+        what: "whose one PT_LOAD starts at file offset 0x1000, not 0",
+        entry: proc::BASE + 0x200,
+        off: 0x1000,
+        va: proc::BASE,
+        filesz: 0x1000,
+        memsz: 0x1000,
+    },
+    BadImage {
+        name: "memsz-probe",
+        what: "whose one PT_LOAD has p_memsz 0x3000 and p_filesz 0x2000",
+        entry: proc::BASE + 0x200,
+        off: 0,
+        va: proc::BASE,
+        filesz: 0x2000,
+        memsz: 0x3000,
+    },
+    BadImage {
+        name: "entry-probe",
+        what: "whose e_entry, BASE + 0x3000, lies past the end of its one PT_LOAD",
+        entry: proc::BASE + 0x3000,
+        off: 0,
+        va: proc::BASE,
+        filesz: 0x2000,
+        memsz: 0x2000,
+    },
+];
+
+/// An 8 KiB image: the ELF header, two program headers — a PT_INTERP naming
+/// "/lib/ld.so" first, then the PT_LOAD `b` describes — and exit(0) at file
+/// offsets 0x200 and 0x1200, where each image's entry lands when it is
+/// mapped from file offset 0 at `BASE`. Lab 12's flat image reads only
+/// PT_LOADs; from lab 13 a program that asks for an interpreter is refused
+/// (lab 13's lesson), so every later kernel refuses all four as well.
+fn bad_image(b: &BadImage) -> Vec<u8> {
+    let mut v = alloc::vec![0u8; 0x2000];
+    let mut put = |off: usize, x: u64, k: usize| v[off..off + k].copy_from_slice(&x.to_le_bytes()[..k]);
+    put(0, 0x0101_0246_4c45_7f, 7); // \x7fELF, 64-bit, little-endian, version 1
+    put(16, 2, 2); // ET_EXEC
+    put(18, 0x3e, 2); // x86-64
+    put(20, 1, 4);
+    put(24, b.entry, 8);
+    put(32, 64, 8); // e_phoff
+    put(52, 64, 2); // e_ehsize
+    put(54, 56, 2); // e_phentsize
+    put(56, 2, 2); // e_phnum
+    put(64, 3, 4); // PT_INTERP
+    put(68, 4, 4); // R
+    put(72, 0x180, 8);
+    put(80, proc::BASE + 0x180, 8);
+    put(88, proc::BASE + 0x180, 8);
+    put(96, 11, 8);
+    put(104, 11, 8);
+    put(112, 1, 8);
+    put(120, 1, 4); // PT_LOAD
+    put(124, 5, 4); // R X
+    put(128, b.off, 8);
+    put(136, b.va, 8);
+    put(144, b.va, 8);
+    put(152, b.filesz, 8);
+    put(160, b.memsz, 8);
+    put(168, 0x1000, 8);
+    v[0x180..0x18b].copy_from_slice(b"/lib/ld.so\0");
+    v[0x200..0x200 + EXIT_CODE.len()].copy_from_slice(EXIT_CODE);
+    v[0x1200..0x1200 + EXIT_CODE.len()].copy_from_slice(EXIT_CODE);
+    v
+}
+
+/// The argv string of the last refusal: 40 KiB, more than a stack page and
+/// more than lab 13's 32 KiB for arguments, so every lab's kernel refuses it.
+static BIG_ARG: [u8; 40 * 1024] = [b'x'; 40 * 1024];
+
+/// The argv string of the spawn that must succeed, beside the name
+/// "fit-probe": the strings and the vector come to 3,583 bytes as lab 12's
+/// reference counts them (the strings with their zero bytes, 3,511; seven
+/// words, 56; its 16 spare), 513 under the stack's top page, so a kernel
+/// that counts the block a little differently still fits it; far under
+/// lab 13's 32 KiB, so every later kernel accepts it too.
+static FIT_ARG: [u8; 3500] = [b'y'; 3500];
+
+/// The pool's free frames, counted by a drain (as `frames_settled` does):
+/// `frame::alloc` until `None`, each frame linked through its first word,
+/// then every one freed. Called with interrupts off.
+fn free_by_drain() -> usize {
+    const END: u64 = u64::MAX;
+    let mut head = END;
+    let mut drained = 0usize;
+    while let Some(f) = frame::alloc() {
+        // SAFETY: a frame just taken from the pool, reached through the HHDM.
+        unsafe { paging::hhdm(f.0).as_mut_ptr::<u64>().write_volatile(head) };
+        head = f.0 .0;
+        drained += 1;
+    }
+    while head != END {
+        // SAFETY: a frame of this drain, linked above.
+        let next = unsafe { paging::hhdm(PhysAddr(head)).as_ptr::<u64>().read_volatile() };
+        frame::free(frame::Frame(PhysAddr(head)));
+        head = next;
+    }
+    drained
+}
+
+/// The spawn the frames are counted around, once a first call of the same
+/// spawn has been refused (whatever the heap grew to hold a copy of the
+/// image or argv then stays grown, and is not the spawn's): interrupts off
+/// from the count before it to the count after. Its result and the free
+/// frames before and after.
+fn counted(img: &[u8], argv: &[&str]) -> (Result<Pid, i64>, usize, usize) {
+    quiet(|| {
+        let before = free_by_drain();
+        let r = proc::spawn_user(img, argv);
+        let after = free_by_drain();
+        (r, before, after)
+    })
+}
+
+/// What the four images did: how many were refused with the right errno,
+/// how many were refused when spawned a second time, and how many of those
+/// second refusals changed the free frames.
+struct ImagesSeen {
+    right: usize,
+    again: usize,
+    kept: usize,
+}
+
+/// The row's last note: what the program with the argv that fits did, what
+/// the four images did, and what became of the big argv (`big`, after "the
+/// N-byte argv"). Printed with interrupts off, as every line of a run that
+/// ends here is.
+fn spawn_summary(ran: bool, im: &ImagesSeen, big: core::fmt::Arguments) {
+    use syscall::errno::ENOEXEC;
+    ktap::note(format_args!(
+        "{SPAWN_ID}: the program with the {}-byte argv {}; {} of the 4 images it must refuse were refused with -{ENOEXEC}, and of the {} refused a second time {} changed the free frames; the {}-byte argv {big}",
+        FIT_ARG.len(),
+        if ran { "ran to exit(0)" } else { "did not run to exit(0)" },
+        im.right,
+        im.again,
+        im.kept,
+        BIG_ARG.len()
+    ));
+}
+
+/// First an argv that fits the stack's top page with room to spare, which
+/// must be accepted and run to exit(0); then four images `spawn_user` must
+/// refuse with -ENOEXEC, each refused image spawned once more with the free
+/// frames counted around that second refusal; then an argv too large for the stack's top page,
+/// refused with -E2BIG and spawned twice: the second refusal must leave the
+/// free frames as they were. The big argv comes last in the run: a kernel
+/// that accepts it has written 40 KiB from one stack frame, so the row is
+/// printed at once and the run ends there, interrupts off.
+fn spawn_refuses(nonce: &str) -> bool {
+    use syscall::errno::ENOEXEC;
+    let mut ok = true;
+    let mut fail = |why: core::fmt::Arguments| {
+        ok = false;
+        note(format_args!("{SPAWN_ID}: {why}"));
+    };
+    // A kernel that refuses this, or whose program does not end in exit(0),
+    // loses this row only: the refusals below still run.
+    let fit = core::str::from_utf8(&FIT_ARG).unwrap_or("y");
+    let ran = match quiet(|| proc::spawn_user(&probe_image(EXIT_CODE), &["fit-probe", fit])) {
+        Err(e) => {
+            fail(format_args!(
+                "a program whose argv holds one string of {} bytes, which fits the stack's top page, was refused with -{e}",
+                FIT_ARG.len()
+            ));
+            false
+        }
+        Ok(p) => {
+            wait_exit(&[p], 2000);
+            let s = exit_of(p);
+            if s != Some(0) {
+                fail(format_args!(
+                    "a program whose argv holds one string of {} bytes, which fits the stack's top page, was accepted as pid {}; it calls exit(0), and it shows {}",
+                    FIT_ARG.len(),
+                    p.0,
+                    status_text(s)
+                ));
+            }
+            s == Some(0)
+        }
+    };
+    // What its ended task left for later goes before any frame is counted below.
+    for _ in 0..4 {
+        sched::yield_now();
+    }
+    // The four images are built once, before the first is spawned, and kept
+    // until the second pass is over: whatever the kernel's heap grows to while
+    // it refuses them, it grows in the first pass, outside every count.
+    let imgs: Vec<Vec<u8>> = BAD_IMAGES.iter().map(bad_image).collect();
+    let mut refused = [false; 4];
+    let mut images = ImagesSeen { right: 0, again: 0, kept: 0 };
+    for (i, b) in BAD_IMAGES.iter().enumerate() {
+        let argv = [b.name, nonce];
+        match quiet(|| proc::spawn_user(&imgs[i], &argv)) {
+            Ok(p) => {
+                fail(format_args!("a program {} was accepted as pid {}; it is refused with -{ENOEXEC}", b.what, p.0));
+                wait_exit(&[p], 2000);
+                continue;
+            }
+            Err(e) if e != ENOEXEC => fail(format_args!("a program {} was refused with -{e}, not -{ENOEXEC}", b.what)),
+            Err(_) => images.right += 1,
+        }
+        refused[i] = true;
+    }
+    // Each image refused above is spawned once more, interrupts off from the
+    // first count to the last: a drain before the first, then one after each
+    // spawn, so each second refusal is held to the frames free just before it.
+    let again = quiet(|| {
+        let mut out = [None, None, None, None];
+        let mut before = free_by_drain();
+        for (i, b) in BAD_IMAGES.iter().enumerate() {
+            if refused[i] {
+                let r = proc::spawn_user(&imgs[i], &[b.name, nonce]);
+                let after = free_by_drain();
+                out[i] = Some((r, before, after));
+                before = after;
+            }
+        }
+        out
+    });
+    drop(imgs);
+    const NTH: [&str; 4] = ["first", "second", "third", "fourth"];
+    for (i, a) in again.into_iter().enumerate() {
+        match a {
+            Some((Ok(p), _, _)) => {
+                fail(format_args!("a program {} was refused once, then accepted as pid {}; it is refused with -{ENOEXEC}", BAD_IMAGES[i].what, p.0));
+                wait_exit(&[p], 2000);
+            }
+            Some((Err(_), before, after)) => {
+                images.again += 1;
+                if before != after {
+                    images.kept += 1;
+                    fail(format_args!(
+                        "refusing the {} of the 4 images it must refuse a second time left {after} frames free where {before} were free before: a refused spawn gives back every frame it took",
+                        NTH[i]
+                    ));
+                }
+            }
+            None => {}
+        }
+    }
+    let img = probe_image(EXIT_CODE);
+    let big = core::str::from_utf8(&BIG_ARG).unwrap_or("x");
+    let argv = ["e2big-probe", big];
+    let on = irq_off();
+    let r = proc::spawn_user(&img, &argv);
+    if let Ok(p) = r {
+        // Interrupts stay off: what the spawn wrote past the stack's frame is never run on.
+        ktap::note(format_args!(
+            "{SPAWN_ID}: a program whose argv holds one string of {} bytes was accepted as pid {}; it is refused with -{E2BIG}",
+            BIG_ARG.len(),
+            p.0
+        ));
+        spawn_summary(ran, &images, format_args!("was accepted as pid {}, and the run ends here", p.0));
+        kernel::kprintln!("not ok {N_SPAWN} - {SPAWN_ID}");
+        ktap::end();
+        halt()
+    }
+    irq_restore(on);
+    let tail = match r {
+        Err(e) if e != E2BIG => {
+            fail(format_args!("a program whose argv holds one string of {} bytes was refused with -{e}, not -{E2BIG}", BIG_ARG.len()));
+            format!("was refused with -{e}, so it was not spawned again and no frame was counted")
+        }
+        _ => match counted(&img, &argv) {
+            (Ok(p), _, _) => {
+                // As above: nothing runs after this.
+                quiet(|| {
+                    ktap::note(format_args!("{SPAWN_ID}: a program whose argv holds one string of {} bytes was refused once, then accepted as pid {}", BIG_ARG.len(), p.0));
+                    spawn_summary(ran, &images, format_args!("was refused with -{E2BIG}, then accepted as pid {}, and the run ends here", p.0));
+                    kernel::kprintln!("not ok {N_SPAWN} - {SPAWN_ID}");
+                    ktap::end();
+                });
+                halt()
+            }
+            (Err(e), before, after) => {
+                let twice = if e == E2BIG { format!("with -{E2BIG} twice") } else { format!("with -{E2BIG}, then with -{e}") };
+                if before != after {
+                    fail(format_args!(
+                        "refusing a program whose argv holds one string of {} bytes left {after} frames free where {before} were free before: a refused spawn gives back every frame it took",
+                        BIG_ARG.len()
+                    ));
+                    format!("was refused {twice}, and its second refusal left {after} frames free where {before} were")
+                } else {
+                    format!("was refused {twice}, and its second refusal left the free frames as they were")
+                }
+            }
+        },
+    };
+    quiet(|| spawn_summary(ran, &images, format_args!("{tail}")));
     ok
 }
 
@@ -1746,8 +2223,10 @@ unsafe extern "C" fn _start() -> ! {
     row(killed && regs_seen, N_KWRITE, KWRITE_ID);
     row(no_vma(&nonce), N_NOVMA, NOVMA_ID);
     row(vma_insert(), N_INSERT, INSERT_ID);
-    // Last: a ring-3 exception no handler takes ends the run in lab 05's default.
+    // Late: a ring-3 exception no handler takes ends the run in lab 05's default.
     row(routed(&nonce), N_ROUTED, ROUTED_ID);
+    // Last: a kernel that accepts the 40 KiB argv ends the run there.
+    row(spawn_refuses(&nonce), N_SPAWN, SPAWN_ID);
     quiet(ktap::end);
     halt()
 }

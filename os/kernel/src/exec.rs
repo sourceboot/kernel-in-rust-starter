@@ -28,7 +28,8 @@ use crate::paging::AddressSpace;
 use crate::proc::{Pid, Process, VmaList};
 use crate::syscall::Errno;
 
-/// `E2BIG`: the strings and the vector do not fit the initial stack.
+/// `E2BIG`: the strings and the vector take more than `ARG_MAX`, or a string
+/// or an array copied in from ring 3 runs past its bound.
 pub const E2BIG: Errno = 7;
 /// `EACCES`: the path names something that is not a regular file.
 pub const EACCES: Errno = 13;

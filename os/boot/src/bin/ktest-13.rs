@@ -7,8 +7,9 @@
 //! served by the learner's `fs::archive::Archive` and mounted at `/` through
 //! the learner's `vfs::mount`; and a directory of this vehicle's own at
 //! `/ktest` (its own `Inode`), through the same `vfs::mount`, holding a
-//! small program, `exec-probe`, and three copies of `args` each broken one
-//! way.
+//! small program, `exec-probe`, three copies of `args` each broken one
+//! way, the programs and directories rows 9–16 use (each named below), and
+//! `sub` and `m0`, `m1`, … (`MAX_MOUNTS` + 2 of them), empty directories.
 //!
 //! `exec-probe` does one thing: `execve(argv[1], &argv[2], envp)`, and if
 //! that returns, `exit(100 + errno)`. Every program in this run is started
@@ -29,6 +30,10 @@
 //!   10   `exec.execve.frees` (this vehicle)
 //!   11   `exec.execve.refuses` (this vehicle)
 //!   12   `exec.execve.replaces` (this vehicle)
+//!   13   `sys.exit_group.status` (this vehicle)
+//!   14   `vfs.walk.edges` (this vehicle)
+//!   15   `exec.archive.refuses` (this vehicle)
+//!   16   `vfs.mount.refuses` (this vehicle)
 //!
 //! `args`' environment carries one more string, `SBOOT_PAD=…`, whose length
 //! the vehicle picks so that the vector has an odd number of words and the
@@ -75,12 +80,22 @@
 //! vehicle routes #UD to a handler of its own, which, on that process's task,
 //! calls `execve(p, "/ktest/machine", …)` and `execve(p, "/ktest/exec-probe",
 //! <the oversized argv>, …)`. The first must return `-ENOEXEC`, the second
-//! `-E2BIG` (Linux's 7: the strings and the vector do not fit the initial
-//! stack; the vehicle holds Linux's number, not the learner's constant), and each must leave the process as it was — its argv, its VMAs, its root, the
+//! `-E2BIG` (Linux's 7: the strings and the vector take more than `ARG_MAX`
+//! bytes; the vehicle holds Linux's number, not the learner's constant), and each must leave the process as it was — its argv, its VMAs, its root, the
 //! address space its task runs on, CR3, and the bytes of every page its VMAs
 //! cover — and the program must go on to `exit(argc)` on its own stack.
 //! Rows 6–8's ring-3 half holds `refuse-probe`'s caller to the same, between
-//! a `ud2` on each side of its `execve`.
+//! a `ud2` on each side of its `execve`. Row 11 then asks for more refusals
+//!: `/ktest/interp` (a PT_INTERP header) and `/ktest/msb`
+//! (`EI_DATA` = 2) are `-ENOEXEC`, and `/ktest/sub`, a directory, is
+//! `-EACCES`, each from `exec::spawn` (no process made) and from a probe's
+//! `execve` (the probe goes on to `exit(100 + errno)`); three programs call
+//! `execve("/ktest/done", …)` themselves with an argv pointer into a page
+//! nothing maps (`-EFAULT`), with a string of 40 KiB and no NUL before an
+//! unmapped page, and with an array of 5,120 pointers and no NULL before
+//! one (each `-E2BIG`: the copy-in's bound is never more than `ARG_MAX`);
+//! and `exec::spawn` of `done` with 8 strings of 31,744 bytes in all must
+//! run, and with one of 32,768 bytes must be `-E2BIG`.
 //!
 //! Row 12 is `execve`'s other half: a second `execve-ud` process, whose #UD
 //! handler calls `execve(p, "/ktest/landed", ["landed"], [])`. The call must
@@ -88,8 +103,32 @@
 //! program run: a trap at its entry, in the same pid, with argv `["landed"]`,
 //! on one space that the record, the task and CR3 agree on and that is not
 //! the old one. Then it must `exit(0)`, and the record's argv stay
-//! `["landed"]`.
-//! Rows 11 and 12 come last: a stubbed `execve` panics.
+//! `["landed"]`. Two more good execs from ring 3 must run:
+//! `/ktest/twoseg`, whose second PT_LOAD (read-write, longer in memory than
+//! in the file) it reads and writes back, `exit(0)`; and
+//! `execve("/ktest/argc", NULL, NULL)` from `/ktest/c-null`, where `argc`
+//! exits 40 + its argc (16 more for a non-empty envp, 32 more for a
+//! non-empty `argv[0]`, 39 for any argc above 1): `exit(40)` (argc 0) or
+//! `exit(41)` (argc 1, `argv[0]` the empty string, as Linux since 5.18),
+//! and `c-null`'s record must keep argv `[]` or `[""]`.
+//!
+//! Rows 13–16: `/ktest/exit-group` calls `exit_group(42)`
+//! (syscall 231) and its status must be `exit(42)`; `vfs::walk` must give
+//! `/ktest/./done`, `/ktest/sub/../done` and `done` from `/ktest` the file
+//! `/ktest/done` gives, `/../args` the file `/args` gives (compared by
+//! `stat`), and `-ENOTDIR` for `/ktest/done/`, `-ENAMETOOLONG` for a
+//! 256-byte name and `-ENOENT` for `/ktestdone`; `Archive::new` must accept
+//! a good one-file archive and refuse with `-EINVAL` each of six copies
+//! broken one way (the magic, a name `a/b`, an empty name, a name that is
+//! not UTF-8, a file past the end, and last a table past the end); and
+//! `vfs::mount` must refuse `ktest` with `-EINVAL` and `/ktest` with
+//! `-EBUSY`, then, mounting at `/ktest/m0`, `/ktest/m1`, …, answer
+//! `-ENOMEM` once the table holds at most `MAX_MOUNTS` (read from the
+//! learner's `vfs`).
+//!
+//! Rows 11 and 12 come after rows 1–10: a stubbed `execve` panics. The
+//! archive row comes after every row a reader that panics on a bad table
+//! must keep, and the mount row last: it fills the table.
 
 #![no_std]
 #![no_main]
@@ -117,13 +156,17 @@ use kernel::idt::{self, TrapFrame};
 use kernel::ktap;
 use kernel::proc::{self, Pid, VmaKind};
 use kernel::sync::SpinLock;
-use kernel::syscall::errno::{EISDIR, ENOENT, ENOEXEC, ENOTDIR};
+use kernel::syscall::errno::{EFAULT, EINVAL, EISDIR, ENOENT, ENOEXEC, ENOMEM, ENOTDIR};
 use kernel::syscall::Errno;
 use kernel::{bootinfo, frame, gdt, heap, irq, sched, serial, syscall, task, time};
 
 /// Linux's `E2BIG` (`errno-base.h`), held here rather than read from the
 /// learner's `exec.rs`, so the row grades the number Linux returns.
 const LINUX_E2BIG: Errno = 7;
+/// Linux's `EACCES`, `EBUSY` and `ENAMETOOLONG`, held here for the same reason.
+const LINUX_EACCES: Errno = 13;
+const LINUX_EBUSY: Errno = 16;
+const LINUX_ENAMETOOLONG: Errno = 36;
 
 const ARCHIVE_LEN: usize = include_bytes!("../../../user/bin/boot.archive").len();
 /// The boot archive, in the kernel image as a section of its own (§A.7).
@@ -136,7 +179,7 @@ const HEAP_START: u64 = 0xffff_ffff_d000_0000;
 const HEAP_PAGES: usize = 16;
 const PM_HZ: u64 = 3_579_545;
 
-const PLAN: usize = 12;
+const PLAN: usize = 16;
 const ARGV_ID: &str = "exec.argc_argv";
 const ARGS_IDS: [&str; 5] = [ARGV_ID, "exec.envp", "exec.rsp.aligned", "exec.auxv.phdr_pagesz", "exec.auxv.random.readable"];
 /// (row, id, the file under /rejects, what is broken)
@@ -150,6 +193,9 @@ const RAN_ANYWAY: i32 = 99;
 /// What `exec-probe` adds to the errno of an `execve` that returned.
 const PROBE_FAILED: i32 = 100;
 const PROBE: &str = "/ktest/exec-probe";
+/// Said of an EFAULT from a probe's own `execve`: the path, argv and envp
+/// it passes are the ones it found on its stack.
+const PROBE_OWN: &str = " for the path, argv and envp it passed on from its own initial stack";
 /// `exec-probe` with a `ud2` on each side of its `execve` (rows 6–8).
 const REFUSE_PROBE: &str = "/ktest/refuse-probe";
 const FREES_ID: &str = "exec.refuse.frees";
@@ -308,8 +354,11 @@ fn errno_text(e: Errno) -> String {
         12 => "ENOMEM",
         13 => "EACCES",
         14 => "EFAULT",
+        16 => "EBUSY",
         20 => "ENOTDIR",
+        21 => "EISDIR",
         22 => "EINVAL",
+        36 => "ENAMETOOLONG",
         38 => "ENOSYS",
         _ => "?",
     };
@@ -486,7 +535,7 @@ fn mount_archive() -> bool {
 
 /// A directory of this vehicle's, served through the learner's VFS.
 struct KtestDir {
-    files: Vec<(&'static str, InodeRef)>,
+    files: Vec<(String, InodeRef)>,
 }
 
 struct MemFile {
@@ -517,13 +566,16 @@ impl Inode for MemFile {
 
 impl Inode for KtestDir {
     fn lookup(&self, name: &str) -> Result<InodeRef, Errno> {
-        self.files.iter().find(|(n, _)| *n == name).map(|(_, f)| f.clone()).ok_or(ENOENT)
+        self.files.iter().find(|(n, _)| n == name).map(|(_, f)| f.clone()).ok_or(ENOENT)
     }
     fn read_at(&self, _off: u64, _buf: &mut [u8]) -> Result<usize, Errno> {
         Err(EISDIR)
     }
     fn getdents(&self, index: u64) -> Result<Option<DirEntry>, Errno> {
-        Ok(self.files.get(index as usize).map(|(n, f)| DirEntry { ino: f.stat().ino, kind: dt::DT_REG, name: String::from(*n) }))
+        Ok(self.files.get(index as usize).map(|(n, f)| {
+            let st = f.stat();
+            DirEntry { ino: st.ino, kind: if st.is_dir() { dt::DT_DIR } else { dt::DT_REG }, name: n.clone() }
+        }))
     }
     fn stat(&self) -> Stat {
         Stat { ino: 1, mode: mode::S_IFDIR | 0o555, nlink: 2, ..Stat::default() }
@@ -672,18 +724,315 @@ fn landed_elf() -> Vec<u8> {
     ])
 }
 
-fn mount_ktest() -> bool {
-    let mut files: Vec<(&'static str, InodeRef)> = Vec::new();
-    files.push(("exec-probe", Arc::new(MemFile { bytes: exec_probe(), ino: 2 })));
-    files.push(("execve-ud", Arc::new(MemFile { bytes: execve_ud(), ino: 6 })));
-    files.push(("machine", Arc::new(MemFile { bytes: broken("machine"), ino: 7 })));
-    files.push(("done", Arc::new(MemFile { bytes: done_elf(), ino: 8 })));
-    files.push(("refuse-probe", Arc::new(MemFile { bytes: refuse_probe(), ino: 9 })));
-    files.push(("landed", Arc::new(MemFile { bytes: landed_elf(), ino: 10 })));
-    for (i, (_, _, name, _)) in REJECTS.iter().enumerate() {
-        files.push((name, Arc::new(MemFile { bytes: broken(name), ino: 3 + i as u64 })));
+// ── Programs with more than one segment, or that call execve with
+// pointers of their own (rows 11–13) ─────────────────────────────────────
+//
+// Each is a static ELF: a text PT_LOAD (R X) at `proc::BASE` from file
+// offset 0, `TEXT_LEN` bytes, code after the program headers and strings at
+// `BASE + TEXT_STR`; optionally a data PT_LOAD (R W) at `DATA_VA` from file
+// offset 0x1000, whose `p_memsz` may run past its `p_filesz`; optionally a
+// PT_INTERP header first, as a linker places it.
+
+const TEXT_STR: u64 = 0x800;
+const TEXT_LEN: usize = 0x900;
+const DATA_VA: u64 = proc::BASE + 0x10000;
+/// The pages of memory the copy-in probes run on for before an unmapped
+/// page: 40 KiB, more than `ARG_MAX`.
+const RUN_ON_PAGES: u64 = 10;
+
+/// A few x86-64 instructions, assembled by hand.
+struct Asm(Vec<u8>);
+
+impl Asm {
+    fn new() -> Asm {
+        Asm(Vec::new())
     }
-    match vfs::mount("/ktest", Arc::new(KtestDir { files })) {
+    fn b(&mut self, x: &[u8]) -> &mut Asm {
+        self.0.extend_from_slice(x);
+        self
+    }
+    fn imm64(&mut self, op: [u8; 2], v: u64) -> &mut Asm {
+        self.0.extend_from_slice(&op);
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    /// `mov rdi, imm64`
+    fn rdi(&mut self, v: u64) -> &mut Asm {
+        self.imm64([0x48, 0xbf], v)
+    }
+    /// `mov rsi, imm64`
+    fn rsi(&mut self, v: u64) -> &mut Asm {
+        self.imm64([0x48, 0xbe], v)
+    }
+    /// `mov rdx, imm64`
+    fn rdx(&mut self, v: u64) -> &mut Asm {
+        self.imm64([0x48, 0xba], v)
+    }
+    /// `mov rcx, imm64`
+    fn rcx(&mut self, v: u64) -> &mut Asm {
+        self.imm64([0x48, 0xb9], v)
+    }
+    /// `mov rax, imm64`
+    fn rax(&mut self, v: u64) -> &mut Asm {
+        self.imm64([0x48, 0xb8], v)
+    }
+    /// `mov rbx, imm64`
+    fn rbx(&mut self, v: u64) -> &mut Asm {
+        self.imm64([0x48, 0xbb], v)
+    }
+    /// `execve(rdi, rsi, rdx)`; if it returns, `exit(100 + errno)`.
+    fn execve_or_exit(&mut self) -> &mut Asm {
+        self.b(&[0xb8, 59, 0, 0, 0, 0x0f, 0x05, 0xf7, 0xd8, 0x83, 0xc0, PROBE_FAILED as u8, 0x89, 0xc7, 0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b])
+    }
+    /// `exit(code)` through syscall `nr` (60 or 231), then `ud2`.
+    fn exit_via(&mut self, nr: u8, code: u8) -> &mut Asm {
+        self.b(&[0xbf, code, 0, 0, 0, 0xb8, nr, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b])
+    }
+}
+
+struct Img {
+    code: Vec<u8>,
+    /// (offset from `TEXT_STR`, bytes)
+    strs: Vec<(u64, Vec<u8>)>,
+    /// (file bytes, `p_memsz`) of the data segment at `DATA_VA`
+    data: Option<(Vec<u8>, u64)>,
+    interp: bool,
+    ei_data: u8,
+}
+
+fn img(code: Vec<u8>) -> Img {
+    Img { code, strs: Vec::new(), data: None, interp: false, ei_data: 1 }
+}
+
+fn str_va(off: u64) -> u64 {
+    proc::BASE + TEXT_STR + off
+}
+
+fn build_elf(i: &Img) -> Vec<u8> {
+    let nph = 1 + i.data.is_some() as usize + i.interp as usize;
+    let code_off = 64 + 56 * nph;
+    let mut b = alloc::vec![0u8; TEXT_LEN];
+    b[code_off..code_off + i.code.len()].copy_from_slice(&i.code);
+    for (o, s) in &i.strs {
+        let o = TEXT_STR as usize + *o as usize;
+        b[o..o + s.len()].copy_from_slice(s);
+    }
+    let interp_off = TEXT_STR as usize + 0xe0;
+    let interp = b"/lib/ld-linux-x86-64.so.2\0";
+    if i.interp {
+        b[interp_off..interp_off + interp.len()].copy_from_slice(interp);
+    }
+    let data_off = 0x1000usize;
+    if let Some((d, _)) = &i.data {
+        b.resize(data_off + d.len(), 0);
+        b[data_off..].copy_from_slice(d);
+    }
+    let put = |b: &mut Vec<u8>, off: usize, v: u64, n: usize| b[off..off + n].copy_from_slice(&v.to_le_bytes()[..n]);
+    put(&mut b, 0, 0x0101_0246_4c45_7f, 7); // \x7fELF, 64-bit, little-endian, version 1
+    b[5] = i.ei_data;
+    put(&mut b, 16, 2, 2); // ET_EXEC
+    put(&mut b, 18, 0x3e, 2); // x86-64
+    put(&mut b, 20, 1, 4);
+    put(&mut b, 24, proc::BASE + code_off as u64, 8); // e_entry
+    put(&mut b, 32, 64, 8); // e_phoff
+    put(&mut b, 52, 64, 2); // e_ehsize
+    put(&mut b, 54, 56, 2); // e_phentsize
+    put(&mut b, 56, nph as u64, 2); // e_phnum
+    let mut ph = 64;
+    // (type, flags, offset, vaddr, filesz, memsz, align)
+    let mut hdr = |b: &mut Vec<u8>, h: [u64; 7]| {
+        put(b, ph, h[0], 4);
+        put(b, ph + 4, h[1], 4);
+        put(b, ph + 8, h[2], 8);
+        put(b, ph + 16, h[3], 8);
+        put(b, ph + 24, h[3], 8);
+        put(b, ph + 32, h[4], 8);
+        put(b, ph + 40, h[5], 8);
+        put(b, ph + 48, h[6], 8);
+        ph += 56;
+    };
+    if i.interp {
+        let n = interp.len() as u64;
+        hdr(&mut b, [3, 4, interp_off as u64, proc::BASE + interp_off as u64, n, n, 1]); // PT_INTERP, R
+    }
+    hdr(&mut b, [1, 5, 0, proc::BASE, TEXT_LEN as u64, TEXT_LEN as u64, 0x1000]); // PT_LOAD, R X
+    if let Some((d, memsz)) = &i.data {
+        hdr(&mut b, [1, 6, data_off as u64, DATA_VA, d.len() as u64, *memsz, 0x1000]); // PT_LOAD, R W
+    }
+    b
+}
+
+/// `exit(0)`, with a PT_INTERP header (`interp`) or another `EI_DATA`.
+fn odd_elf(interp: bool, ei_data: u8) -> Vec<u8> {
+    build_elf(&Img { interp, ei_data, ..img(Asm::new().exit_via(60, 0).0.clone()) })
+}
+
+/// The word `twoseg` finds in its data segment.
+const TWOSEG_WORD: u64 = 0x1122_3344_5566_7788;
+
+/// `twoseg`: a second PT_LOAD, R W, at `DATA_VA`: 8 bytes from the file, then
+/// zeroes to the end of its second page. It reads the word at `DATA_VA` (`exit(1)` if
+/// it is not `TWOSEG_WORD`), stores it a page up, in the zeroed part, reads
+/// it back (`exit(2)` if it differs), then `exit(0)`.
+fn twoseg_elf() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.rax(DATA_VA).b(&[0x48, 0x8b, 0x00]); //               mov rax, [rax]
+    a.rbx(TWOSEG_WORD).b(&[0x48, 0x39, 0xd8, 0x75, 0]); //  cmp rax, rbx; jne fail1
+    let jne1 = a.0.len();
+    a.rcx(DATA_VA + 0x1008).b(&[0x48, 0x89, 0x01, 0x48, 0x8b, 0x11, 0x48, 0x39, 0xda, 0x75, 0]); // mov [rcx], rax; mov rdx, [rcx]; cmp rdx, rbx; jne fail2
+    let jne2 = a.0.len();
+    a.exit_via(60, 0);
+    let fail1 = a.0.len();
+    a.exit_via(60, 1);
+    let fail2 = a.0.len();
+    a.exit_via(60, 2);
+    let mut c = a.0.clone();
+    c[jne1 - 1] = (fail1 - jne1) as u8;
+    c[jne2 - 1] = (fail2 - jne2) as u8;
+    build_elf(&Img { data: Some((TWOSEG_WORD.to_le_bytes().to_vec(), 0x2000)), ..img(c) })
+}
+
+/// What `argc` exits with for an argc of 0 and an empty envp; 41 is an argc
+/// of 1 whose `argv[0]` is the empty string (Linux since 5.18 for a NULL
+/// argv). Both pass.
+const ARGC_BASE: i32 = 40;
+/// What `argc` adds for a non-empty envp, and for a non-empty `argv[0]`.
+const ARGC_ENVP: i32 = 16;
+const ARGC_ARGV0: i32 = 32;
+/// What `argc` exits with for any argc above 1 (one code, from a 64-bit
+/// compare, so no count can wrap onto a pass).
+const ARGC_MANY: i32 = 39;
+
+/// `argc`: `exit(39)` for an argc above 1; else `exit(40 + argc)`, 16 more
+/// when `envp[0]` is not NULL and 32 more when argc is 1 and `argv[0]` is
+/// not the empty string. It tests argc before it reads `argv[0]` (at argc 0
+/// that word is argv's NULL), and reads `argv[0]`'s first byte with no NULL
+/// test, so an argc of 1 over a NULL `argv[0]` faults on page 0.
+fn argc_elf() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.b(&[0x48, 0x8b, 0x0c, 0x24]); //          mov rcx, [rsp]             argc
+    a.b(&[0x48, 0x83, 0xf9, 0x01, 0x77, 0]); //  cmp rcx, 1; ja many
+    let ja = a.0.len();
+    a.b(&[0x48, 0x8b, 0x54, 0xcc, 0x10]); //    mov rdx, [rsp+rcx*8+16]    envp[0]
+    a.b(&[0x8d, 0x79, ARGC_BASE as u8]); //     lea edi, [rcx+40]
+    a.b(&[0x48, 0x85, 0xc9, 0x74, 0]); //       test rcx, rcx; jz env
+    let jz = a.0.len();
+    a.b(&[0x48, 0x8b, 0x44, 0x24, 0x08]); //    mov rax, [rsp+8]           argv[0]
+    a.b(&[0x80, 0x38, 0x00, 0x74, 0x03]); //    cmp byte [rax], 0; je +3
+    a.b(&[0x83, 0xc7, ARGC_ARGV0 as u8]); //    add edi, 32
+    let env = a.0.len();
+    a.b(&[0x48, 0x85, 0xd2, 0x74, 0x03]); //    env: test rdx, rdx; jz +3
+    a.b(&[0x83, 0xc7, ARGC_ENVP as u8]); //     add edi, 16
+    a.b(&[0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]); // mov eax, 60; syscall; ud2
+    let many = a.0.len();
+    a.exit_via(60, ARGC_MANY as u8); //         many: exit(39)
+    let mut c = a.0.clone();
+    c[ja - 1] = (many - ja) as u8;
+    c[jz - 1] = (env - jz) as u8;
+    build_elf(&img(c))
+}
+
+/// What `exit-group` passes to syscall 231.
+const EXIT_GROUP_CODE: u8 = 42;
+
+/// `exit-group`: `exit_group(42)`, syscall 231; it never calls `exit`.
+fn exit_group_elf() -> Vec<u8> {
+    build_elf(&img(Asm::new().exit_via(231, EXIT_GROUP_CODE).0.clone()))
+}
+
+/// A program that runs `prep`, then `execve(path, argv_va, envp_va)` from
+/// ring 3 with pointers of its own, and `exit(100 + errno)` if it returns.
+fn caller_elf(path: &str, argv_va: u64, envp_va: u64, prep: &[u8], data: Option<(Vec<u8>, u64)>, strs: &[(u64, &[u8])]) -> Vec<u8> {
+    let mut a = Asm::new();
+    a.b(prep).rdi(str_va(0)).rsi(argv_va).rdx(envp_va).execve_or_exit();
+    let mut p = Vec::from(path.as_bytes());
+    p.push(0);
+    let mut all = alloc::vec![(0u64, p)];
+    all.extend(strs.iter().map(|(o, s)| (*o, Vec::from(*s))));
+    build_elf(&Img { strs: all, data, ..img(a.0.clone()) })
+}
+
+/// `c-efault`: `execve("/ktest/done", 0x1000, NULL)`: an argv pointer into
+/// a page nothing maps.
+fn c_efault_elf() -> Vec<u8> {
+    caller_elf(DONE, 0x1000, 0, &[], None, &[])
+}
+
+/// `c-null`: `execve("/ktest/argc", NULL, NULL)`.
+fn c_null_elf() -> Vec<u8> {
+    caller_elf("/ktest/argc", 0, 0, &[], None, &[])
+}
+
+/// `c-string`: argv `["x", s]`, where `s` is `RUN_ON_PAGES` pages of `a`
+/// with no NUL, and the page after them is mapped by nothing.
+fn c_string_elf() -> Vec<u8> {
+    let mut argv = Vec::new();
+    for w in [str_va(0x40), DATA_VA + 0x1000, 0] {
+        argv.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut prep = Asm::new();
+    // cld; rdi = the string; rcx = its length; al = 'a'; rep stosb
+    prep.b(&[0xfc]).rdi(DATA_VA + 0x1000).rcx(RUN_ON_PAGES * 4096).b(&[0xb0, b'a', 0xf3, 0xaa]);
+    caller_elf(DONE, DATA_VA, 0, &prep.0, Some((argv, 0x1000 + RUN_ON_PAGES * 4096)), &[(0x40, b"x\0")])
+}
+
+/// `c-array`: an argv array of `RUN_ON_PAGES` pages of pointers to `"x"`
+/// with no NULL, and the page after them mapped by nothing. Its data
+/// segment holds 8 bytes of the file (zero), so its `p_offset` lies inside
+/// the file, as `c-string`'s does.
+fn c_array_elf() -> Vec<u8> {
+    let mut prep = Asm::new();
+    // cld; rdi = the array; rcx = its words; rax = &"x"; rep stosq
+    prep.b(&[0xfc]).rdi(DATA_VA).rcx(RUN_ON_PAGES * 512).rax(str_va(0x40)).b(&[0xf3, 0x48, 0xab]);
+    caller_elf(DONE, DATA_VA, 0, &prep.0, Some((alloc::vec![0u8; 8], RUN_ON_PAGES * 4096)), &[(0x40, b"x\0")])
+}
+
+/// `/ktest`'s root, and its directory `sub`, kept for row 14's walks and
+/// row 16's mounts.
+static KTEST_ROOT: SpinLock<Option<InodeRef>> = SpinLock::new(None);
+
+fn file(bytes: Vec<u8>, ino: u64) -> InodeRef {
+    Arc::new(MemFile { bytes, ino })
+}
+
+fn dir(files: Vec<(String, InodeRef)>) -> InodeRef {
+    Arc::new(KtestDir { files })
+}
+
+/// The empty directories under `/ktest` that row 16 mounts on:
+/// `MAX_MOUNTS` + 2 of them, `m0`, `m1`, …
+fn mount_point(k: usize) -> String {
+    format!("/ktest/m{k}")
+}
+
+fn mount_ktest() -> bool {
+    let mut files: Vec<(String, InodeRef)> = Vec::new();
+    let mut add = |name: &str, f: InodeRef| files.push((String::from(name), f));
+    add("exec-probe", file(exec_probe(), 2));
+    add("execve-ud", file(execve_ud(), 6));
+    add("machine", file(broken("machine"), 7));
+    add("done", file(done_elf(), 8));
+    add("refuse-probe", file(refuse_probe(), 9));
+    add("landed", file(landed_elf(), 10));
+    for (i, (_, _, name, _)) in REJECTS.iter().enumerate() {
+        add(name, file(broken(name), 3 + i as u64));
+    }
+    add("interp", file(odd_elf(true, 1), 11));
+    add("msb", file(odd_elf(false, 2), 12));
+    add("twoseg", file(twoseg_elf(), 13));
+    add("argc", file(argc_elf(), 14));
+    add("exit-group", file(exit_group_elf(), 15));
+    add("c-efault", file(c_efault_elf(), 16));
+    add("c-null", file(c_null_elf(), 17));
+    add("c-string", file(c_string_elf(), 18));
+    add("c-array", file(c_array_elf(), 19));
+    add("sub", dir(Vec::new()));
+    for k in 0..vfs::MAX_MOUNTS + 2 {
+        add(&mount_point(k)["/ktest/".len()..], dir(Vec::new()));
+    }
+    let root = dir(files);
+    *KTEST_ROOT.lock() = Some(root.clone());
+    match vfs::mount("/ktest", root) {
         Ok(()) => true,
         Err(e) => {
             note(format_args!("vfs: mount(\"/ktest\", the test's directory) returned {}", errno_text(e)));
@@ -1232,7 +1581,7 @@ fn execve_refuses(mounted: bool, big: &[&str]) {
                 note(format_args!("{EXECVE_ID}: pid {}: {} returned {}", pid.0, what[i], if e > 0 { errno_text(e) } else { format!("{e}") }));
                 if !errno_ok {
                     ok = false;
-                    note(format_args!("{EXECVE_ID}: {} must return {}", what[i], if i == 0 { "-8 (ENOEXEC)" } else { "-7 (E2BIG): the strings and the vector do not fit the initial stack" }));
+                    note(format_args!("{EXECVE_ID}: {} must return {}", what[i], if i == 0 { "-8 (ENOEXEC)" } else { "-7 (E2BIG): the strings and the vector take more than ARG_MAX bytes" }));
                 }
                 if *after != s.before {
                     ok = false;
@@ -1260,7 +1609,149 @@ fn execve_refuses(mounted: bool, big: &[&str]) {
             }
         }
     }
+    refusals_more(&mut ok);
+    copy_in_bounds(&mut ok);
+    arg_max_pair(&mut ok);
     row(ok, EXECVE_ROW, EXECVE_ID);
+}
+
+/// Row 11, more refusals: each file is refused by `exec::spawn` with
+/// `want`, no process made, and by a running program's `execve` with the
+/// same errno, the program going on to `exit(100 + want)`.
+fn refusals_more(ok: &mut bool) {
+    let files: [(&str, &str, Errno); 3] = [
+        ("/ktest/interp", "a program that asks for an interpreter (PT_INTERP)", ENOEXEC),
+        ("/ktest/msb", "a program whose e_ident says big-endian (ELFDATA2MSB)", ENOEXEC),
+        ("/ktest/sub", "a directory", LINUX_EACCES),
+    ];
+    for (path, what, want) in files {
+        let name = &path["/ktest/".len()..];
+        let (r, procs) = quiet(|| {
+            let p0 = nprocs();
+            (exec::spawn(path, &[name], &[]), (p0, nprocs()))
+        });
+        match r {
+            Err(e) if e == want => {}
+            Err(e) => {
+                *ok = false;
+                note(format_args!("{EXECVE_ID}: exec::spawn(\"{path}\"), {what}, returned {}, not {}", errno_text(e), errno_text(want)));
+            }
+            Ok(pid) => {
+                *ok = false;
+                note(format_args!("{EXECVE_ID}: exec::spawn(\"{path}\"), {what}, accepted it as pid {}, where it must return {}", pid.0, errno_text(want)));
+                wait_exit(pid, 2000);
+            }
+        }
+        if r.is_err() && procs.1 != procs.0 {
+            *ok = false;
+            note(format_args!("{EXECVE_ID}: exec::spawn(\"{path}\"), {what}, was refused but left {} processes where there were {}", procs.1, procs.0));
+        }
+        let Some((pid, ended, st)) = probe(EXECVE_ID, path, &[name], &[]) else {
+            *ok = false;
+            continue;
+        };
+        let code = PROBE_FAILED + want as i32;
+        if st != Some(code << 8) {
+            *ok = false;
+            let why = match (st, probe_errno(st)) {
+                _ if !ended => String::from("did not end within 5 s"),
+                (_, Some(e)) if e as Errno == EFAULT => format!("execve returned {}{PROBE_OWN}", errno_text(EFAULT)),
+                (_, Some(e)) => format!("execve returned {}", errno_text(e as Errno)),
+                (other, _) => format!("{}, as if execve accepted it", status_text(other)),
+            };
+            note(format_args!("{EXECVE_ID}: pid {}'s execve(\"{path}\"), {what}: {why}, where it returns {} and the program goes on to exit({code})", pid.0, errno_text(want)));
+        }
+    }
+}
+
+/// Row 11, the copy-in: each program calls `execve("/ktest/done", …)`
+/// itself with pointers of its own, and exits `100 + errno` when the call
+/// returns.
+fn copy_in_bounds(ok: &mut bool) {
+    // (the program, what its argv is, the errno, whether it writes that argv
+    // into its own second PT_LOAD first)
+    let callers: [(&str, &str, Errno, bool); 3] = [
+        ("/ktest/c-efault", "an argv pointer into a page nothing maps", EFAULT, false),
+        ("/ktest/c-string", "an argv string that runs on with no NUL for 40 KiB, to a page nothing maps", LINUX_E2BIG, true),
+        ("/ktest/c-array", "an argv array of 5,120 pointers with no end, then a page nothing maps", LINUX_E2BIG, true),
+    ];
+    for (path, what, want, in_data) in callers {
+        let name = &path["/ktest/".len()..];
+        let pid = match quiet(|| exec::spawn(path, &[name], &[])) {
+            Ok(p) => p,
+            Err(e) => {
+                *ok = false;
+                note(format_args!(
+                    "{EXECVE_ID}: exec::spawn(\"{path}\") returned {}, where it starts the program: a static executable whose second PT_LOAD is writable and runs on in memory past its 8 file bytes",
+                    errno_text(e)
+                ));
+                continue;
+            }
+        };
+        let ended = wait_exit(pid, 5000);
+        let st = exit_of(pid);
+        let code = PROBE_FAILED + want as i32;
+        if st != Some(code << 8) {
+            *ok = false;
+            let why = match (st, probe_errno(st)) {
+                _ if !ended => String::from("did not end within 5 s"),
+                (_, Some(e)) => format!("its execve returned {}", errno_text(e as Errno)),
+                (Some(s), _) if s & 0x7f != 0 && in_data => format!(
+                    "it was {} before its execve returned; it writes that argv into its own second, writable PT_LOAD first: that segment was not mapped as its program header says, or your copy-in faulted it on that argv",
+                    status_text(Some(s))
+                ),
+                (Some(s), _) if s & 0x7f != 0 => format!("it was {}: a pointer execve cannot read is an errno for the caller, not a fault", status_text(Some(s))),
+                (other, _) => format!("{}, as if its execve ran /ktest/done", status_text(other)),
+            };
+            note(format_args!("{EXECVE_ID}: pid {} ({path}) called execve with {what}: {why}, where the call returns {} and it goes on to exit({code})", pid.0, errno_text(want)));
+        }
+    }
+}
+
+/// The `ARG_MAX` pair's two argvs: 8 strings of 3,967 bytes (31,744 with
+/// their NULs), which must run; and `done` with one of 32,768, which is
+/// more than `ARG_MAX` by itself.
+const FIT_STRS: usize = 8;
+const FIT_LEN: usize = 3967;
+const OVER_LEN: usize = 32768;
+
+/// Row 11, both sides of `ARG_MAX`, through the kernel's own `exec::spawn`.
+fn arg_max_pair(ok: &mut bool) {
+    let fit: Vec<String> = (0..FIT_STRS).map(|i| String::from(((b'b' + i as u8) as char).encode_utf8(&mut [0; 4]) as &str).repeat(FIT_LEN)).collect();
+    let fit: Vec<&str> = fit.iter().map(|s| s.as_str()).collect();
+    match quiet(|| exec::spawn(DONE, &fit, &[])) {
+        Ok(pid) => {
+            let ended = wait_exit(pid, 5000);
+            let st = exit_of(pid);
+            if st != Some(0) {
+                *ok = false;
+                note(format_args!(
+                    "{EXECVE_ID}: {DONE} started with 8 argv strings of 31,744 bytes in all then {}, where it exits 0",
+                    if ended { status_text(st) } else { String::from("did not end within 5 s") }
+                ));
+            }
+        }
+        Err(e) => {
+            *ok = false;
+            note(format_args!(
+                "{EXECVE_ID}: exec::spawn(\"{DONE}\") with 8 argv strings of 31,744 bytes in all returned {}, where it must run: they and the vector fit in ARG_MAX (32 KiB)",
+                errno_text(e)
+            ));
+        }
+    }
+    let over = "j".repeat(OVER_LEN);
+    match quiet(|| exec::spawn(DONE, &["done", over.as_str()], &[])) {
+        Err(e) if e == LINUX_E2BIG => {}
+        Err(e) => {
+            *ok = false;
+            note(format_args!("{EXECVE_ID}: exec::spawn(\"{DONE}\") with an argv string of 32,768 bytes returned {}, not -7 (E2BIG)", errno_text(e)));
+        }
+        Ok(pid) => {
+            *ok = false;
+            note(format_args!("{EXECVE_ID}: exec::spawn(\"{DONE}\") with an argv string of 32,768 bytes, more than ARG_MAX, accepted it as pid {}, where it must return -7 (E2BIG)", pid.0));
+            wait_exit(pid, 2000);
+        }
+    }
 }
 
 // ── Row 12: execve itself, succeeding, replaces the caller ───────────────
@@ -1369,7 +1860,321 @@ fn execve_replaces(mounted: bool) {
         ok = false;
         note(format_args!("{REPLACES_ID}: pid {}'s record keeps argv {rec_argv}, where the program it was given runs as [\"landed\"]", pid.0));
     }
+    replaces_more(&mut ok);
     row(ok, REPLACES_ROW, REPLACES_ID);
+}
+
+/// Row 12, two more good execs from ring 3: a program of two `PT_LOAD`s,
+/// the second writable and longer in memory than in the file; and
+/// `execve("/ktest/argc", NULL, NULL)`, which runs `argc` with an empty
+/// environment and an argc of 0, or of 1 with `argv[0]` the empty string
+/// (Linux since 5.18).
+fn replaces_more(ok: &mut bool) {
+    match probe(REPLACES_ID, "/ktest/twoseg", &["twoseg"], &[]) {
+        Some((_, _, Some(0))) => {}
+        Some((pid, ended, st)) => {
+            *ok = false;
+            let why = match (st, probe_errno(st)) {
+                _ if !ended => String::from("did not end within 5 s"),
+                (_, Some(e)) if e as Errno == EFAULT => format!("the call returned {}{PROBE_OWN}", errno_text(EFAULT)),
+                (_, Some(e)) => format!("the call returned {}", errno_text(e as Errno)),
+                (Some(s), _) if s == 1 << 8 => String::from("it ended exit(1): its second segment's first word was not the file's"),
+                (Some(s), _) if s == 2 << 8 => String::from("it ended exit(2): a word stored in its second segment's zeroed part did not read back"),
+                (other, _) => format!("it was {}", status_text(other)),
+            };
+            note(format_args!(
+                "{REPLACES_ID}: pid {} called execve on /ktest/twoseg, which reads and writes its second PT_LOAD (read-write: a word from the file, then zeroes to two pages): {why}, where it exits 0",
+                pid.0
+            ));
+        }
+        None => *ok = false,
+    }
+    let pid = match quiet(|| exec::spawn("/ktest/c-null", &["c-null"], &[])) {
+        Ok(p) => p,
+        Err(e) => {
+            *ok = false;
+            return note(format_args!("{REPLACES_ID}: exec::spawn(\"/ktest/c-null\") returned {}; nothing ran", errno_text(e)));
+        }
+    };
+    let ended = wait_exit(pid, 5000);
+    let st = exit_of(pid);
+    // The record's argv as well as the status: `c-null` exits 100 - rax if
+    // its execve returns, so a return of 59 or 60 would read as 41 or 40.
+    let (rec_argv, _) = record_of(pid);
+    let passes = [ARGC_BASE, ARGC_BASE + 1].iter().any(|c| st == Some(c << 8));
+    let empty = [String::from("[]"), format!("{:?}", [""])];
+    let took = empty.contains(&rec_argv);
+    // The caller's own argv still in the record: its execve came back to it.
+    let kept = rec_argv == format!("{:?}", ["c-null"]);
+    if !passes || !took {
+        *ok = false;
+        // The record before the code: a code `argc` can exit with (39 to 89)
+        // is `c-null`'s own 100 - rax when its execve returned 11 to 61, so
+        // it is read as argc's words only when the record no longer holds
+        // c-null's argv. A code above 100 is only ever `c-null`'s, an errno,
+        // whatever the record.
+        let how = if st.is_some_and(|s| s & 0x7f != 0) { "was" } else { "ended" };
+        let why = match (st, probe_errno(st)) {
+            _ if !ended => String::from("did not end within 5 s"),
+            (_, Some(e)) => format!("its execve returned {}", errno_text(e as Errno)),
+            _ if kept => format!(
+                "it {how} {}, but its record keeps argv {rec_argv}: its execve returned to it, or the record never took the new program's argv",
+                status_text(st)
+            ),
+            _ if passes => format!(
+                "it {how} {}, but its record keeps argv {rec_argv}, not the argv the new program runs with",
+                status_text(st)
+            ),
+            (Some(s), _) if s == ARGC_MANY << 8 => String::from("/ktest/argc ran and read an argc above 1"),
+            (Some(s), _) if s & 0x7f == 0 && [0, 1, 16, 17, 33, 49].contains(&(((s >> 8) & 0xff) - ARGC_BASE)) => {
+                let c = ((s >> 8) & 0xff) - ARGC_BASE;
+                format!(
+                    "/ktest/argc ran and read an argc of {}{} and {} environment",
+                    c & 1,
+                    if c & ARGC_ARGV0 != 0 { " whose argv[0] is not the empty string" } else if c & 1 == 1 { " whose argv[0] is the empty string" } else { "" },
+                    if c & ARGC_ENVP != 0 { "a non-empty" } else { "an empty" }
+                )
+            }
+            (Some(s), _) if s & 0x7f != 0 => format!(
+                "it was {}: /ktest/argc reads argv[0] when argc is 1, so it faults if argc is 1 over a NULL argv[0]",
+                status_text(st)
+            ),
+            (other, _) => status_text(other),
+        };
+        note(format_args!(
+            "{REPLACES_ID}: pid {} (/ktest/c-null) called execve(\"/ktest/argc\", NULL, NULL): {why}, where /ktest/argc runs with argc 0 (exit({ARGC_BASE})) or, as Linux does since 5.18, with argc 1 and argv[0] the empty string (exit({})), and an empty envp either way",
+            pid.0,
+            ARGC_BASE + 1
+        ));
+    }
+}
+
+// ── Row 13: exit_group's status ──────────────────────────────────────────
+
+const EXIT_GROUP_ID: &str = "sys.exit_group.status";
+const EXIT_GROUP_ROW: usize = 13;
+
+fn exit_group_status(mounted: bool) {
+    if !mounted {
+        note(format_args!("{EXIT_GROUP_ID}: /ktest is not mounted"));
+        return row(false, EXIT_GROUP_ROW, EXIT_GROUP_ID);
+    }
+    let path = "/ktest/exit-group";
+    let pid = match quiet(|| exec::spawn(path, &["exit-group"], &[])) {
+        Ok(p) => p,
+        Err(e) => {
+            note(format_args!("{EXIT_GROUP_ID}: exec::spawn(\"{path}\") returned {}; nothing ran", errno_text(e)));
+            return row(false, EXIT_GROUP_ROW, EXIT_GROUP_ID);
+        }
+    };
+    let ended = wait_exit(pid, 5000);
+    let st = exit_of(pid);
+    let want = (EXIT_GROUP_CODE as i32) << 8;
+    if st != Some(want) {
+        note(format_args!(
+            "{EXIT_GROUP_ID}: pid {} ({path}) called exit_group({EXIT_GROUP_CODE}), syscall 231, and then {}, where its status is exit({EXIT_GROUP_CODE})",
+            pid.0,
+            if ended { status_text(st) } else { String::from("did not end within 5 s") }
+        ));
+    }
+    row(st == Some(want), EXIT_GROUP_ROW, EXIT_GROUP_ID);
+}
+
+// ── Row 14: the walk's edges ─────────────────────────────────────────────
+
+const WALK_ID: &str = "vfs.walk.edges";
+const WALK_ROW: usize = 14;
+
+/// What a walk found, as its `stat` tells it apart: (ino, mode, size).
+fn walked(cwd: &InodeRef, path: &str) -> Result<(u64, u32, u64), Errno> {
+    quiet(|| vfs::walk(cwd, path)).map(|f| {
+        let s = f.stat();
+        (s.ino, s.mode, s.size)
+    })
+}
+
+fn walked_text(r: &Result<(u64, u32, u64), Errno>) -> String {
+    match r {
+        Ok((ino, mode, size)) => format!("a file (ino {ino}, mode {mode:#o}, {size} bytes)"),
+        Err(e) => errno_text(*e),
+    }
+}
+
+fn walk_edges(mounted: bool) {
+    if !mounted {
+        note(format_args!("{WALK_ID}: /ktest is not mounted"));
+        return row(false, WALK_ROW, WALK_ID);
+    }
+    let (Ok(root), Some(ktest)) = (quiet(vfs::root), KTEST_ROOT.lock().clone()) else {
+        note(format_args!("{WALK_ID}: vfs::root() gave no root"));
+        return row(false, WALK_ROW, WALK_ID);
+    };
+    let mut ok = true;
+    let done = walked(&root, DONE);
+    let args = walked(&root, "/args");
+    if done.is_err() || args.is_err() {
+        ok = false;
+        note(format_args!("{WALK_ID}: walk(\"{DONE}\") gave {} and walk(\"/args\") {}; both are files", walked_text(&done), walked_text(&args)));
+    }
+    let long = format!("/ktest/{}", "n".repeat(vfs::NAME_MAX + 1));
+    // (cwd, its name, the path, what it must give, what that is)
+    let same: [(&InodeRef, &str, &str, &Result<(u64, u32, u64), Errno>, &str); 4] = [
+        (&root, "/", "/ktest/./done", &done, "`.` stays where it is"),
+        (&root, "/", "/ktest/sub/../done", &done, "`..` returns to the directory before it"),
+        (&root, "/", "/../args", &args, "a `..` at the walk's start stays at the start"),
+        (&ktest, "/ktest", "done", &done, "a relative path starts at the cwd"),
+    ];
+    for (cwd, cwd_name, path, want, why) in same {
+        let got = walked(cwd, path);
+        if got != *want || got.is_err() {
+            ok = false;
+            note(format_args!(
+                "{WALK_ID}: walk({cwd_name}, \"{path}\") gave {}, where {why}, so it is what the plain path gives: {}",
+                walked_text(&got),
+                walked_text(want)
+            ));
+        }
+    }
+    let refused: [(&str, &str, Errno, &str); 3] = [
+        ("/ktest/done/", "/ktest/done/", ENOTDIR, "a file followed by a trailing `/`"),
+        (long.as_str(), "/ktest/nnn… (a 256-byte name)", LINUX_ENAMETOOLONG, "a component longer than NAME_MAX (255)"),
+        ("/ktestdone", "/ktestdone", ENOENT, "/ktest is a prefix of /ktestdone only as a string; a mount matches only at a `/` boundary"),
+    ];
+    for (path, shown, want, why) in refused {
+        let got = walked(&root, path);
+        if got != Err(want) {
+            ok = false;
+            note(format_args!("{WALK_ID}: walk(/, \"{shown}\") gave {}, not {}: {why}", walked_text(&got), errno_text(want)));
+        }
+    }
+    row(ok, WALK_ROW, WALK_ID);
+}
+
+// ── Row 15: the archive refuses what is not one ──────────────────────────
+
+const ARCHIVE_ID: &str = "exec.archive.refuses";
+const ARCHIVE_ROW: usize = 15;
+/// One entry: a 56-byte name, an offset and a size (`os/user/README.md`).
+const ENTRY: usize = 72;
+const NAME_LEN: usize = 56;
+/// The good archive this row breaks one way at a time: one entry, `f`, of
+/// 4 bytes, right after the table.
+const GOOD_LEN: usize = 12 + ENTRY + 4;
+
+fn archive_bytes(edit: impl FnOnce(&mut Vec<u8>)) -> &'static [u8] {
+    let mut b = alloc::vec![0u8; GOOD_LEN];
+    b[..8].copy_from_slice(&ARCHIVE[..8]);
+    b[8..12].copy_from_slice(&1u32.to_le_bytes());
+    b[12] = b'f';
+    b[12 + NAME_LEN..12 + NAME_LEN + 8].copy_from_slice(&((12 + ENTRY) as u64).to_le_bytes());
+    b[12 + NAME_LEN + 8..12 + ENTRY].copy_from_slice(&4u64.to_le_bytes());
+    b[12 + ENTRY..].copy_from_slice(b"data");
+    edit(&mut b);
+    Vec::leak(b)
+}
+
+fn archive_refuses() {
+    let mut ok = true;
+    let good = archive_bytes(|_| {});
+    if let Err(e) = Archive::new(good) {
+        ok = false;
+        note(format_args!("{ARCHIVE_ID}: Archive::new over a good archive of one 4-byte file `f` ({GOOD_LEN} bytes) returned {}", errno_text(e)));
+    }
+    // (what is wrong, the edit); the table that runs past the end comes
+    // last: a reader that slices it unchecked panics there.
+    type Edit = fn(&mut Vec<u8>);
+    let bad: [(&str, Edit); 6] = [
+        ("its magic is wrong", |b| b[0] ^= 0xff),
+        ("an entry's name is `a/b`", |b| b[12..15].copy_from_slice(b"a/b")),
+        ("an entry's name is empty", |b| b[12] = 0),
+        ("an entry's name is not UTF-8 (the byte 0xff)", |b| b[12] = 0xff),
+        ("an entry's file runs 4 bytes past the end", |b| b[12 + NAME_LEN + 8] = 8),
+        ("its count says 2 entries, a table that runs past the end", |b| b[8] = 2),
+    ];
+    for (what, edit) in bad {
+        match Archive::new(archive_bytes(edit)) {
+            Err(e) if e == EINVAL => {}
+            Err(e) => {
+                ok = false;
+                note(format_args!("{ARCHIVE_ID}: Archive::new where {what} returned {}, not -22 (EINVAL)", errno_text(e)));
+            }
+            Ok(a) => {
+                ok = false;
+                note(format_args!("{ARCHIVE_ID}: Archive::new accepted an archive where {what} (len() {}); it must return -22 (EINVAL)", a.len()));
+            }
+        }
+    }
+    row(ok, ARCHIVE_ROW, ARCHIVE_ID);
+}
+
+// ── Row 16: mount refuses (last: it fills the table) ─────────────────────
+
+const MOUNT_ID: &str = "vfs.mount.refuses";
+const MOUNT_ROW: usize = 16;
+/// The mounts this vehicle made before row 16: `/` and `/ktest`.
+const MOUNTED_BEFORE: usize = 2;
+
+fn mount_refuses(mounted: bool) {
+    if !mounted {
+        note(format_args!("{MOUNT_ID}: /ktest is not mounted"));
+        return row(false, MOUNT_ROW, MOUNT_ID);
+    }
+    let mut ok = true;
+    let empty = || dir(Vec::new());
+    for (path, want, why) in [("ktest", EINVAL, "a relative path"), ("/ktest", LINUX_EBUSY, "a path already mounted")] {
+        match quiet(|| vfs::mount(path, empty())) {
+            Err(e) if e == want => {}
+            r => {
+                ok = false;
+                note(format_args!(
+                    "{MOUNT_ID}: mount(\"{path}\", a directory), {why}, {}, not {}",
+                    match r {
+                        Ok(()) => String::from("was accepted"),
+                        Err(e) => format!("returned {}", errno_text(e)),
+                    },
+                    errno_text(want)
+                ));
+            }
+        }
+    }
+    // Fill the table: at most MAX_MOUNTS mounts, two of them already made.
+    let max = vfs::MAX_MOUNTS;
+    let mut accepted = 0;
+    let mut last = None;
+    for k in 0..max + 2 {
+        match quiet(|| vfs::mount(&mount_point(k), empty())) {
+            Ok(()) => accepted += 1,
+            Err(e) => {
+                last = Some((k, e));
+                break;
+            }
+        }
+    }
+    match last {
+        Some((_, e)) if e == ENOMEM && accepted + MOUNTED_BEFORE <= max => {}
+        Some((_, e)) if e == ENOMEM => {
+            ok = false;
+            note(format_args!(
+                "{MOUNT_ID}: with / and /ktest mounted and MAX_MOUNTS = {max}, {accepted} more mounts were accepted, {} in all, past MAX_MOUNTS, before -12 (ENOMEM)",
+                accepted + MOUNTED_BEFORE
+            ));
+        }
+        Some((k, e)) => {
+            ok = false;
+            note(format_args!(
+                "{MOUNT_ID}: with / and /ktest mounted and MAX_MOUNTS = {max}, {accepted} more mounts were accepted and mount(\"{}\", a directory) returned {}, where a full table is -12 (ENOMEM)",
+                mount_point(k),
+                errno_text(e)
+            ));
+        }
+        None => {
+            ok = false;
+            note(format_args!(
+                "{MOUNT_ID}: with / and /ktest mounted and MAX_MOUNTS = {max}, all {accepted} more mounts were accepted, past MAX_MOUNTS: the table never answered -12 (ENOMEM)"
+            ));
+        }
+    }
+    row(ok, MOUNT_ROW, MOUNT_ID);
 }
 
 // ── The machine ──────────────────────────────────────────────────────────
@@ -1450,6 +2255,10 @@ unsafe extern "C" fn _start() -> ! {
     execve_frees(mounted);
     execve_refuses(mounted, &big);
     execve_replaces(mounted);
+    exit_group_status(mounted);
+    walk_edges(mounted);
+    archive_refuses();
+    mount_refuses(mounted);
     quiet(ktap::end);
     halt()
 }
